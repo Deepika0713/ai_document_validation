@@ -1,0 +1,6 @@
+# PaddleOCR 2.x currently requires a PaddlePaddle wheel; Python 3.14 is not supported.
+numpy>=1.26,<2.0; python_version >= "3.11" and python_version < "3.13"
+PaddleOCR==2.10.0; python_version >= "3.11" and python_version < "3.13"
+paddlepaddle==3.3.1; python_version >= "3.11" and python_version < "3.13"
+opencv-python-headless>=4.10,<4.12
+Pillow>=10.0

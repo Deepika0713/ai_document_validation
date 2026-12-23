@@ -1,0 +1,5 @@
+# YOLO11 and OCR integrations. Install on Python 3.11 or 3.12 for PaddleOCR.
+-r requirements-ocr.txt
+ultralytics>=8.3,<9.0
+torch>=2.4
+Pillow>=10.0
