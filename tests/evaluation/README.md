@@ -4,7 +4,7 @@ This framework evaluates the existing FastAPI endpoint in-process through FastAP
 
 ## Add samples and labels
 
-Follow [dataset/README.md](./dataset/README.md). Add authorised and masked or synthetic files under `dataset/`, then add one manifest row per file to `dataset/manifest.csv`. The required columns are:
+Follow [dataset/README.md](./dataset/README.md). Add authorised and masked or synthetic files under `dataset/`, copy the tracked template to the git-ignored `dataset/manifest.local.csv`, and add one row per file there. The required columns are:
 
 `filename, expected_category, expected_result, description, quality_category, image_condition, source_type, notes`
 
@@ -19,7 +19,8 @@ From the repository root in GitHub Codespaces:
 ```bash
 source .venv/bin/activate
 python --version
-python tests/evaluation/scripts/run_evaluation.py
+python tests/evaluation/scripts/run_evaluation.py \
+  --manifest tests/evaluation/dataset/manifest.local.csv
 ```
 
 The interpreter should report Python 3.12.3 in the verified Codespaces environment. Set up dependencies and headless OpenCV using the root README if `.venv` is not configured. The evaluator invokes the in-process API with the actual locally loaded model services.

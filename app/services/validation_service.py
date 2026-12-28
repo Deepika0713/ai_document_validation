@@ -2,7 +2,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from app.schemas.validation_schema import DocumentType, ValidationResponse, ValidationStatus
+from app.schemas.validation_schema import (
+    HolderNameCheck,
+    HolderNameStatus,
+    ValidationResponse,
+    ValidationStatus,
+)
 from app.services import (
     image_preprocessing_service,
     image_quality_service,
@@ -10,7 +15,7 @@ from app.services import (
     qwen_service,
     visual_classifier_service,
 )
-from app.services.description_service import expected_document
+from app.services.description_service import expected_document, is_yolo_supported
 from app.services.document_classification_service import (
     TypeEvidence,
     classify_from_text,
@@ -18,6 +23,7 @@ from app.services.document_classification_service import (
     looks_like_sparse_plain_paper,
 )
 from app.services.file_service import DocumentPage, process_upload
+from app.services.holder_name_service import NameCheckResult, check_holder_name
 from app.services.ocr_service import OCRResult
 from app.services.visual_classifier_service import ClassifierResult
 
@@ -34,9 +40,10 @@ class PageAnalysis:
 
 
 def _response(
-    expected: DocumentType,
+    expected: str,
     status: ValidationStatus,
-    detected: DocumentType | None,
+    detected: str | None,
+    name_check: NameCheckResult,
     reason: str,
     checks: dict[str, str],
 ) -> ValidationResponse:
@@ -50,6 +57,11 @@ def _response(
         status=status,
         expected_document=expected,
         detected_document=detected,
+        holder_name_check=HolderNameCheck(
+            status=name_check.status,
+            name_match=name_check.name_match,
+            evidence=name_check.evidence,
+        ),
         reason=reason,
         checks=checks,
     )
@@ -79,7 +91,7 @@ def _analyze_pages(pages: list[DocumentPage]) -> list[PageAnalysis]:
     return analyses
 
 
-def _text_type(page: PageAnalysis) -> DocumentType | None:
+def _text_type(page: PageAnalysis) -> str | None:
     return page.text_evidence.detected if page.text_evidence else None
 
 
@@ -87,7 +99,7 @@ def _classifier_is_confident(page: PageAnalysis) -> bool:
     return bool(page.classifier and page.classifier.available and page.classifier.confident)
 
 
-def _classifier_type(page: PageAnalysis) -> DocumentType | None:
+def _classifier_type(page: PageAnalysis) -> str | None:
     return page.classifier.document_type if _classifier_is_confident(page) else None
 
 
@@ -101,12 +113,16 @@ def _has_conflicting_evidence(page: PageAnalysis) -> bool:
 def _run_qwen_check(
     page: PageAnalysis,
     description: str,
-    expected: DocumentType,
-    detected: DocumentType | None,
+    expected: str,
+    detected: str | None,
+    holder_name: str,
     checks: dict[str, str],
-) -> bool:
-    """Run Qwen only on the selected page; return whether its evidence conflicts."""
-    result = qwen_service.analyze_with_qwen(page.image, description)
+) -> tuple[bool, str | None]:
+    """Run Qwen on the selected page.
+
+    Returns (conflicts: bool, holder_name_hint: str | None).
+    """
+    result = qwen_service.analyze_with_qwen(page.image, description, holder_name)
     checks["vlm_analysis"] = (
         "PASSED"
         if result.available
@@ -117,7 +133,7 @@ def _run_qwen_check(
         )
     )
     if not result.available:
-        return False
+        return False, None
     if (
         result.quality_sufficient is False
         or result.printed_identity_card is False
@@ -127,27 +143,61 @@ def _run_qwen_check(
         or result.detected_category in {"OTHER", "UNKNOWN"}
     ):
         checks["vlm_analysis"] = "CONFLICT"
-        return True
+        return True, None
     if result.structure_visible is False:
         checks["visual_analysis"] = "CONFLICT"
-        return True
-    if result.description_match is None or result.detected is None:
+        return True, None
+    if result.description_match is None or result.detected_category is None:
         checks["vlm_analysis"] = "INSUFFICIENT"
-        return True
-    if result.detected is not None and detected is not None and result.detected != detected:
+        return True, None
+    # For general categories, compare detected_category_label against expected
+    vlm_detected = result.detected_category_label or result.detected_category
+    if vlm_detected is not None and detected is not None and vlm_detected != detected:
         checks["vlm_analysis"] = "CONFLICT"
-        return True
+        return True, None
     if result.description_match is False and detected == expected:
         checks["vlm_analysis"] = "CONFLICT"
-        return True
+        return True, None
     if result.description_match is True and detected != expected:
         checks["vlm_analysis"] = "CONFLICT"
-        return True
-    return False
+        return True, None
+    return False, result.holder_name_hint
 
 
-def validate_document(description: str, filename: str, content_type: str | None, data: bytes):
+def _name_check_for_pages(
+    usable_pages: list[PageAnalysis],
+    holder_name: str,
+    vlm_hint: str | None,
+) -> NameCheckResult:
+    """Aggregate OCR lines from usable pages and check the holder name."""
+    all_lines = []
+    for page in usable_pages:
+        if page.ocr and page.ocr.available:
+            all_lines.extend(page.ocr.lines)
+    return check_holder_name(holder_name, all_lines, vlm_hint)
+
+
+def _unable(
+    expected: str,
+    detected: str | None,
+    holder_name: str,
+    usable: list[PageAnalysis],
+    reason: str,
+    checks: dict[str, str],
+) -> ValidationResponse:
+    name_check = _name_check_for_pages(usable, holder_name, None)
+    return _response(expected, ValidationStatus.UNABLE_TO_VERIFY, detected, name_check, reason, checks)
+
+
+def validate_document(
+    description: str,
+    holder_name: str,
+    filename: str,
+    content_type: str | None,
+    data: bytes,
+) -> ValidationResponse:
     expected = expected_document(description)
+    yolo_applicable = is_yolo_supported(expected)
     pages = process_upload(filename, content_type, data)
     checks = {
         "image_quality": "INSUFFICIENT",
@@ -157,13 +207,15 @@ def validate_document(description: str, filename: str, content_type: str | None,
         "visual_analysis": "INSUFFICIENT",
         "vlm_analysis": "NOT_CONFIGURED",
     }
+    if not yolo_applicable:
+        checks["document_detection"] = "NOT_APPLICABLE_CLASSIFIER"
+        checks["classifier_analysis"] = "NOT_APPLICABLE_CLASSIFIER"
+
     analyses = _analyze_pages(pages)
     usable = [page for page in analyses if page.quality_sufficient]
     if not usable:
-        return _response(
-            expected,
-            ValidationStatus.UNABLE_TO_VERIFY,
-            None,
+        return _unable(
+            expected, None, holder_name, [],
             "Image quality is insufficient for reliable validation.",
             checks,
         )
@@ -178,40 +230,116 @@ def validate_document(description: str, filename: str, content_type: str | None,
     ]
     if available_ocr:
         checks["ocr"] = "PASSED"
-    if available_classifiers:
-        checks["document_detection"] = "NOT_APPLICABLE_CLASSIFIER"
-        checks["classifier_analysis"] = (
-            "PASSED" if confident_classifiers else "INSUFFICIENT"
-        )
+    if yolo_applicable:
+        if available_classifiers:
+            checks["document_detection"] = "NOT_APPLICABLE_CLASSIFIER"
+            checks["classifier_analysis"] = (
+                "PASSED" if confident_classifiers else "INSUFFICIENT"
+            )
     if any(
         page.document_layout or _classifier_is_confident(page)
         for page in usable
     ):
         checks["visual_analysis"] = "PASSED"
 
+    # --- General certificate path (no YOLO support) ---
+    if not yolo_applicable:
+        if not available_ocr:
+            return _unable(
+                expected, None, holder_name, usable,
+                "OCR is unavailable; reliable document text evidence cannot be checked.",
+                checks,
+            )
+        # For general certificates, rely on VLM + OCR layout
+        # Pick the best-quality page for VLM
+        layout_pages = [p for p in available_ocr if p.document_layout]
+        selected = layout_pages[0] if layout_pages else available_ocr[0]
+        vlm_conflict, vlm_hint = _run_qwen_check(
+            selected, description, expected, expected, holder_name, checks
+        )
+        name_check = _name_check_for_pages(usable, holder_name, vlm_hint)
+        if vlm_conflict:
+            return _response(
+                expected,
+                ValidationStatus.UNABLE_TO_VERIFY,
+                None,
+                name_check,
+                "VLM evidence conflicts with the supplied description; reliable validation is not possible.",
+                checks,
+            )
+        if not qwen_service.settings.qwen_enabled:
+            # VLM disabled: can only verify if OCR layout is present
+            if not layout_pages:
+                return _response(
+                    expected,
+                    ValidationStatus.UNABLE_TO_VERIFY,
+                    None,
+                    name_check,
+                    "VLM is not configured and OCR layout evidence is insufficient for this document type.",
+                    checks,
+                )
+            # OCR layout present but no VLM — report UNABLE_TO_VERIFY for non-YOLO types
+            return _response(
+                expected,
+                ValidationStatus.UNABLE_TO_VERIFY,
+                None,
+                name_check,
+                "VLM is required to validate this document type but is not configured.",
+                checks,
+            )
+        # VLM available and no conflict
+        if name_check.status == HolderNameStatus.MISMATCH:
+            return _response(
+                expected,
+                ValidationStatus.MISMATCH,
+                expected,
+                name_check,
+                "Document category is consistent with the description, but the holder name does not match.",
+                checks,
+            )
+        if name_check.status == HolderNameStatus.MATCH:
+            return _response(
+                expected,
+                ValidationStatus.MATCH,
+                expected,
+                name_check,
+                "VLM and OCR evidence are consistent with the supplied description and holder name. "
+                "This does not verify government authenticity.",
+                checks,
+            )
+        return _response(
+            expected,
+            ValidationStatus.UNABLE_TO_VERIFY,
+            expected,
+            name_check,
+            "Document category is consistent, but the holder name could not be verified with sufficient confidence.",
+            checks,
+        )
+
+    # --- YOLO-supported identity card path ---
     if not available_ocr:
         best_page = max(
             confident_classifiers,
             key=lambda page: page.classifier.confidence or 0,
             default=None,
         )
-        return _response(
+        return _unable(
             expected,
-            ValidationStatus.UNABLE_TO_VERIFY,
             _classifier_type(best_page) if best_page else None,
+            holder_name,
+            usable,
             "OCR is unavailable, so reliable document text evidence cannot be checked.",
             checks,
         )
 
-    # Keep OCR indicators, layout, and classifier output page-local. Combining
-    # evidence from different PDF pages could make unrelated pages look like one ID.
     conflicts = [page for page in usable if _has_conflicting_evidence(page)]
     if conflicts:
         checks["classifier_analysis"] = "CONFLICT"
-        return _response(
+        return _unable(
             expected,
-            ValidationStatus.UNABLE_TO_VERIFY,
             _text_type(conflicts[0]),
+            holder_name,
+            usable,
             "OCR and the visual classifier disagree on a page; reliable validation is not possible.",
             checks,
         )
@@ -228,23 +356,48 @@ def validate_document(description: str, filename: str, content_type: str | None,
             matching_pages,
             key=lambda page: page.classifier.confidence or 0,
         )
-        if _run_qwen_check(selected, description, expected, expected, checks):
+        vlm_conflict, vlm_hint = _run_qwen_check(
+            selected, description, expected, expected, holder_name, checks
+        )
+        if vlm_conflict:
+            return _unable(
+                expected,
+                expected,
+                holder_name,
+                usable,
+                "OCR, classifier, and vision-language evidence conflict; reliable validation is not possible.",
+                checks,
+            )
+        name_check = _name_check_for_pages(usable, holder_name, vlm_hint)
+        if name_check.status == HolderNameStatus.MISMATCH:
             return _response(
                 expected,
-                ValidationStatus.UNABLE_TO_VERIFY,
+                ValidationStatus.MISMATCH,
                 expected,
-                "OCR, classifier, and vision-language evidence conflict; reliable validation is not possible.",
+                name_check,
+                "Document category matches, but the holder name does not match.",
+                checks,
+            )
+        if name_check.status == HolderNameStatus.MATCH:
+            return _response(
+                expected,
+                ValidationStatus.MATCH,
+                expected,
+                name_check,
+                "OCR indicators, visible layout, and the trained visual classifier agree with the "
+                "supplied description and holder name. This does not verify government authenticity.",
                 checks,
             )
         return _response(
             expected,
-            ValidationStatus.MATCH,
+            ValidationStatus.UNABLE_TO_VERIFY,
             expected,
-            "OCR indicators, visible layout, and the trained visual classifier agree with the supplied description. This does not verify government authenticity.",
+            name_check,
+            "Document category matches, but the holder name could not be verified with sufficient confidence.",
             checks,
         )
 
-    mismatch_pages: list[tuple[PageAnalysis, DocumentType]] = []
+    mismatch_pages: list[tuple[PageAnalysis, str]] = []
     other_pages: list[PageAnalysis] = []
     for page in available_ocr:
         text_type = _text_type(page)
@@ -269,11 +422,16 @@ def validate_document(description: str, filename: str, content_type: str | None,
             if _classifier_is_confident(item[0]) and item[0].classifier.confidence
             else 0,
         )
-        if _run_qwen_check(selected, description, expected, detected, checks):
-            return _response(
+        vlm_conflict, vlm_hint = _run_qwen_check(
+            selected, description, expected, detected, holder_name, checks
+        )
+        name_check = _name_check_for_pages(usable, holder_name, vlm_hint)
+        if vlm_conflict:
+            return _unable(
                 expected,
-                ValidationStatus.UNABLE_TO_VERIFY,
                 detected,
+                holder_name,
+                usable,
                 "OCR or classifier evidence conflicts with the vision-language analysis.",
                 checks,
             )
@@ -281,24 +439,25 @@ def validate_document(description: str, filename: str, content_type: str | None,
             expected,
             ValidationStatus.MISMATCH,
             detected,
+            name_check,
             "Reliable page-level evidence identifies a different supported document type.",
             checks,
         )
     if len(mismatch_types) > 1 or (mismatch_types and other_pages):
-        return _response(
-            expected,
-            ValidationStatus.UNABLE_TO_VERIFY,
-            None,
+        return _unable(
+            expected, None, holder_name, usable,
             "Different pages contain conflicting document-type evidence.",
             checks,
         )
     if other_pages:
         selected = other_pages[0]
-        if _run_qwen_check(selected, description, expected, None, checks):
-            return _response(
-                expected,
-                ValidationStatus.UNABLE_TO_VERIFY,
-                None,
+        vlm_conflict, vlm_hint = _run_qwen_check(
+            selected, description, expected, None, holder_name, checks
+        )
+        name_check = _name_check_for_pages(usable, holder_name, vlm_hint)
+        if vlm_conflict:
+            return _unable(
+                expected, None, holder_name, usable,
                 "The visual classifier and vision-language evidence conflict.",
                 checks,
             )
@@ -306,6 +465,7 @@ def validate_document(description: str, filename: str, content_type: str | None,
             expected,
             ValidationStatus.MISMATCH,
             None,
+            name_check,
             "The trained visual classifier identifies the page as other than a supported identity document.",
             checks,
         )
@@ -315,14 +475,16 @@ def validate_document(description: str, filename: str, content_type: str | None,
         and page.ocr.available
         and looks_like_sparse_plain_paper(page.ocr.lines, page.image)
         and page.text_evidence
-        and page.text_evidence.scores[expected] == 1
+        and page.text_evidence.scores.get(expected, 0) == 1
         for page in usable
     )
     if sparse_paper:
+        name_check = _name_check_for_pages(usable, holder_name, None)
         return _response(
             expected,
             ValidationStatus.MISMATCH,
             None,
+            name_check,
             "The image contains sparse text on a plain sheet and lacks a structured identity-document layout.",
             checks,
         )
@@ -335,10 +497,11 @@ def validate_document(description: str, filename: str, content_type: str | None,
     detected = _classifier_type(best_classifier) if best_classifier else None
     if detected == expected:
         checks["classifier_analysis"] = "INSUFFICIENT"
-    return _response(
+    return _unable(
         expected,
-        ValidationStatus.UNABLE_TO_VERIFY,
         detected,
+        holder_name,
+        usable,
         "OCR indicators, layout, and visual classification do not provide sufficient page-level evidence for a reliable match.",
         checks,
     )

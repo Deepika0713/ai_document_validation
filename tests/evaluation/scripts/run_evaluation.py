@@ -35,6 +35,7 @@ MANIFEST_FIELDS = {
     "expected_category",
     "expected_result",
     "description",
+    "holder_name",
     "quality_category",
     "image_condition",
     "source_type",
@@ -59,6 +60,7 @@ RESULT_FIELDS = [
     "filename",
     "expected_category",
     "expected_result",
+    "holder_name_status",
     "quality_category",
     "image_condition",
     "source_type",
@@ -117,6 +119,8 @@ def _sample_error(sample: dict[str, str], dataset_root: Path) -> str | None:
         return "expected_result must be YES, NO, or UNABLE_TO_VERIFY"
     if not sample.get("description"):
         return "description is required"
+    if not sample.get("holder_name"):
+        return "holder_name is required"
     if sample.get("quality_category", "").lower() not in QUALITY_CATEGORIES:
         return "quality_category must be clear or degraded"
     if not sample.get("image_condition"):
@@ -213,6 +217,7 @@ def _evaluate_sample(
         "classifier_confidence": "",
         "ocr_evidence_status": "UNAVAILABLE",
         "image_quality_status": "UNAVAILABLE",
+        "holder_name_status": "UNAVAILABLE",
         "page_evidence": "[]",
         "processing_time_ms": "",
         "error": "",
@@ -283,7 +288,10 @@ def _evaluate_sample(
         ):
             response = client.post(
                 "/api/validate-document",
-                data={"description": sample["description"]},
+                data={
+                    "description": sample["description"],
+                    "holder_name": sample.get("holder_name", "Unknown"),
+                },
                 files={"file": (path.name, data, _mime_type(path.suffix))},
             )
         elapsed_ms = (time.perf_counter() - start) * 1000
@@ -307,6 +315,10 @@ def _evaluate_sample(
         ).upper()
         base_record["image_quality_status"] = str(
             checks.get("image_quality", "UNAVAILABLE")
+        ).upper()
+        name_check = body.get("holder_name_check", {})
+        base_record["holder_name_status"] = str(
+            name_check.get("status", "UNAVAILABLE")
         ).upper()
         if capture_classifier:
             category, confidence = _captured_category(list(classifier_results.values()))
@@ -443,7 +455,7 @@ def _decision_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _category_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     labelled = []
-    for row in records:
+    for row in _unique_documents(records):
         expected = _expected_category_for_classifier(row["expected_category"])
         predicted = row["classifier_category"] or "UNAVAILABLE"
         labelled.append(
@@ -512,6 +524,18 @@ def _category_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             "UNAVAILABLE remain explicit predictions."
         ),
     }
+
+
+def _unique_documents(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    documents = []
+    for row in records:
+        document_id = str(row.get("filename") or row.get("sample_id") or "")
+        if document_id in seen:
+            continue
+        seen.add(document_id)
+        documents.append(row)
+    return documents
 
 
 def _per_category(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -609,12 +633,14 @@ def _report(
     records: list[dict[str, Any]],
     production_threshold: float,
     thresholds: list[dict[str, Any]],
+    evaluation_note: str | None = None,
 ) -> str:
-    categories, conditions, quality_categories = _dataset_counts(records)
+    documents = _unique_documents(records)
+    categories, conditions, quality_categories = _dataset_counts(documents)
     metrics = _decision_metrics(records)
     classifier = _category_metrics(records)
     quality_metrics = _metrics_by_quality(records)
-    source_counts = Counter(row["source_type"].lower() for row in records)
+    source_counts = Counter(row["source_type"].lower() for row in documents)
     real_sample_count = sum(
         count
         for source, count in source_counts.items()
@@ -645,12 +671,26 @@ def _report(
     lines = [
         "# Evaluation report",
         "",
-        f"- Dataset samples: **{len(records)}**",
-        f"- Labelled authorised/masked samples: **{real_sample_count}**",
+        f"- Evaluation cases: **{len(records)}**",
+        f"- Unique documents: **{len(documents)}**",
+        f"- Labelled authorised/masked documents: **{real_sample_count}**",
         f"- Synthetic samples: **{source_counts.get('synthetic', 0)}**",
         f"- Configured production classifier threshold: **{production_threshold:.4f}**",
         f"- Average API processing time: **{_metric(average_time)} ms**",
         "",
+    ]
+    if evaluation_note:
+        lines.extend([f"> {evaluation_note}", ""])
+    if len(thresholds) < 2:
+        lines.extend(
+            [
+                "Only the configured production threshold was evaluated; no comparative "
+                "threshold conclusion can be drawn.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
         "## Dataset distribution",
         "",
         _md_table(
@@ -673,7 +713,8 @@ def _report(
         "",
         "## Three-state API decision performance",
         "",
-    ]
+        ]
+    )
     if not records:
         lines.extend(
             [
@@ -745,7 +786,8 @@ def _report(
             "## Raw classifier category performance",
             "",
             "This is separate from the API decision metric and is based on the classifier class "
-            "for each usable page. Mixed-page samples are `MULTIPLE`; unavailable inferences are "
+            "for each unique document (the same image may have matching and mismatched description "
+            "cases). Mixed-page samples are `MULTIPLE`; unavailable inferences are "
             "`UNAVAILABLE`.",
             "",
             f"- Category samples: **{classifier['sample_count']}**",
@@ -874,6 +916,10 @@ def _report(
             "- This API checks description consistency, not government issuance or authenticity.",
             "- Review false positives and false negatives manually using authorised samples; do not "
             "tune the production threshold from a small or non-representative set.",
+            "- The clear/degraded grouping in this run was assigned by the configured OpenCV quality "
+            "gate, not an independent human quality label; all completed images passed that gate.",
+            "- This run includes no handwritten, other-document, or degraded-image samples, and Voter "
+            "ID coverage is too small for a useful category estimate.",
             "- OCR language coverage, occlusion, crop detection, unseen layouts, and domain shift "
             "remain limitations.",
             "",
@@ -939,8 +985,11 @@ def run_evaluation(
     threshold_rows = [
         _threshold_summary(threshold, runs[threshold]) for threshold in thresholds
     ]
-    category_counts, condition_counts, quality_category_counts = _dataset_counts(baseline)
-    source_counts = Counter(row["source_type"].lower() for row in baseline)
+    unique_documents = _unique_documents(baseline)
+    category_counts, condition_counts, quality_category_counts = _dataset_counts(
+        unique_documents
+    )
+    source_counts = Counter(row["source_type"].lower() for row in unique_documents)
     authorized_count = sum(
         count
         for source, count in source_counts.items()
@@ -948,6 +997,7 @@ def run_evaluation(
     )
     document = {
         "dataset_size": len(baseline),
+        "unique_document_count": len(unique_documents),
         "evaluation_type": (
             "real_labelled"
             if authorized_count

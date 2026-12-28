@@ -31,19 +31,21 @@ def _response(
     image_quality="SUFFICIENT",
     cropped=False,
     obstructed=False,
+    holder_name=None,
 ):
-    return json.dumps(
-        {
-            "document_category": document_category,
-            "printed_identity_card": printed_identity_card,
-            "handwritten_paper": handwritten_paper,
-            "layout_consistent": layout_consistent,
-            "image_quality": image_quality,
-            "cropped": cropped,
-            "obstructed": obstructed,
-            "requested_category_matches": requested_category_matches,
-        }
-    )
+    payload = {
+        "document_category": document_category,
+        "printed_identity_card": printed_identity_card,
+        "handwritten_paper": handwritten_paper,
+        "layout_consistent": layout_consistent,
+        "image_quality": image_quality,
+        "cropped": cropped,
+        "obstructed": obstructed,
+        "requested_category_matches": requested_category_matches,
+    }
+    if holder_name is not None:
+        payload["holder_name"] = holder_name
+    return json.dumps(payload)
 
 
 def _configure_qwen(monkeypatch, model_path, **overrides):

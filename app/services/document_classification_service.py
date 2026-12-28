@@ -4,22 +4,24 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from app.schemas.validation_schema import DocumentType
 from app.services.ocr_service import OCRLine
 
 
+# OCR indicator groups for YOLO-supported identity card types.
+# For general certificates, OCR classification is not attempted here;
+# VLM and description matching handle those.
 _INDICATORS = {
-    DocumentType.AADHAAR: (
+    "AADHAAR": (
         (r"\baadhaar\b|\baadhar\b",),
         (r"\buidai\b|unique identification authority",),
         (r"\bgovernment of india\b|govt\.?\s+of\s+india",),
     ),
-    DocumentType.PAN: (
+    "PAN": (
         (r"\bpermanent account number\b|\bpan card\b",),
         (r"\bincome tax department\b|income tax",),
         (r"\bgovt\.?\s+of\s+india\b|government of india",),
     ),
-    DocumentType.VOTER_ID: (
+    "VOTER_ID": (
         (r"election commission of india|\beci\b",),
         (r"elector(?:'s)? photo identity card|voter identity card",),
         (r"\bepic\b|\bvoter id\b",),
@@ -29,16 +31,16 @@ _INDICATORS = {
 
 @dataclass
 class TypeEvidence:
-    detected: DocumentType | None
-    scores: dict[DocumentType, int]
-    matched_indicators: dict[DocumentType, int]
+    detected: str | None
+    scores: dict[str, int]
+    matched_indicators: dict[str, int]
     confident: bool
 
 
 def classify_from_text(lines: list[OCRLine]) -> TypeEvidence:
     text = " ".join(line.text.lower() for line in lines)
-    scores: dict[DocumentType, int] = {}
-    indicators: dict[DocumentType, int] = {}
+    scores: dict[str, int] = {}
+    indicators: dict[str, int] = {}
     for category, groups in _INDICATORS.items():
         count = sum(
             1 for patterns in groups if any(re.search(pattern, text) for pattern in patterns)

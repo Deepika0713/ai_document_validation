@@ -6,7 +6,6 @@ import cv2
 import numpy as np
 
 from app.config import settings
-from app.schemas.validation_schema import DocumentType
 
 _last_error: str | None = None
 
@@ -15,7 +14,7 @@ _last_error: str | None = None
 class ClassifierResult:
     available: bool
     label: str | None = None
-    document_type: DocumentType | None = None
+    document_type: str | None = None
     confidence: float | None = None
     confident: bool = False
     error: str | None = None
@@ -100,9 +99,9 @@ def classify_document_image(image: np.ndarray) -> ClassifierResult:
                 available=False, error="YOLO returned an unknown class index."
             )
         document_type = {
-            "aadhaar": DocumentType.AADHAAR,
-            "pan": DocumentType.PAN,
-            "voter": DocumentType.VOTER_ID,
+            "aadhaar": "AADHAAR",
+            "pan": "PAN",
+            "voter": "VOTER_ID",
         }.get(label)
         _last_error = None
         return ClassifierResult(

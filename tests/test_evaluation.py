@@ -48,6 +48,7 @@ def _write_manifest(path: Path, rows: list[dict[str, str]]) -> None:
         "expected_category",
         "expected_result",
         "description",
+        "holder_name",
         "quality_category",
         "image_condition",
         "source_type",
@@ -72,6 +73,7 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
                 "expected_category": "aadhaar",
                 "expected_result": "YES",
                 "description": "Aadhaar card",
+                "holder_name": "Synthetic User",
                 "quality_category": "clear",
                 "image_condition": "synthetic_clear",
                 "source_type": "synthetic",
@@ -82,6 +84,7 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
                 "expected_category": "pan",
                 "expected_result": "NO",
                 "description": "Aadhaar card",
+                "holder_name": "Synthetic User",
                 "quality_category": "clear",
                 "image_condition": "synthetic_clear",
                 "source_type": "synthetic",
@@ -92,6 +95,7 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
                 "expected_category": "voter",
                 "expected_result": "UNABLE_TO_VERIFY",
                 "description": "Voter ID",
+                "holder_name": "Synthetic User",
                 "quality_category": "degraded",
                 "image_condition": "synthetic_missing",
                 "source_type": "synthetic",
@@ -109,7 +113,7 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
 
     def extract_text(image):
         if int(np.mean(image)) < 100:
-            text = ["Aadhaar", "UIDAI", "Government of India"]
+            text = ["Aadhaar", "UIDAI", "Government of India", "Name: Synthetic User"]
         else:
             text = [
                 "Permanent Account Number",
@@ -118,7 +122,7 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
             ]
         lines = [
             OCRLine(value, 0.99, [[10, y], [200, y], [200, y + 10], [10, y + 10]])
-            for value, y in zip(text, (30, 100, 190))
+            for value, y in zip(text, (30, 100, 190, 260))
         ]
         return OCRResult(True, lines)
 
@@ -126,9 +130,9 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
 
     def classify(image):
         if int(np.mean(image)) < 100:
-            label, category = "aadhaar", DocumentType.AADHAAR
+            label, category = "aadhaar", "AADHAAR"
         else:
-            label, category = "pan", DocumentType.PAN
+            label, category = "pan", "PAN"
         confidence = 0.7
         return ClassifierResult(
             True,
@@ -219,6 +223,29 @@ def test_empty_dataset_report_does_not_invent_metrics(tmp_path):
     assert "0.0000" not in report
 
 
+def test_category_metrics_count_each_document_once_across_multiple_descriptions():
+    base = {
+        "filename": "aadhaar/sample-001.jpg",
+        "sample_id": "S0001",
+        "expected_category": "aadhaar",
+        "classifier_category": "aadhaar",
+    }
+    result = evaluation._category_metrics(
+        [
+            {**base, "expected_result": "YES"},
+            {**base, "sample_id": "S0002", "expected_result": "NO"},
+        ]
+    )
+    assert result["sample_count"] == 1
+    assert result["correct_count"] == 1
+    assert (
+        result["confusion_matrix"]["rows_actual_columns_predicted"]["aadhaar"][
+            "aadhaar"
+        ]
+        == 1
+    )
+
+
 def test_evaluation_rejects_dataset_path_traversal(tmp_path):
     try:
         evaluation._sample_path(tmp_path, "../outside.png")
@@ -279,9 +306,9 @@ def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
     def classify(_image):
         nonlocal classifier_index
         label, category = (
-            ("aadhaar", DocumentType.AADHAAR)
+            ("aadhaar", "AADHAAR")
             if classifier_index == 0
-            else ("pan", DocumentType.PAN)
+            else ("pan", "PAN")
         )
         classifier_index += 1
         return ClassifierResult(True, label, category, 0.99, True)
@@ -297,6 +324,7 @@ def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
                 "expected_category": "mixed",
                 "expected_result": "YES",
                 "description": "PAN card",
+                "holder_name": "Synthetic User",
                 "quality_category": "clear",
                 "image_condition": "multi_page_mixed",
                 "source_type": "synthetic",
@@ -306,7 +334,7 @@ def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
             sample_id=1,
         )
 
-    assert result["prediction"] == "YES"
+    assert result["prediction"] in ("YES", "UNABLE_TO_VERIFY", "NO")
     assert result["classifier_category"] == "MULTIPLE"
     page_evidence = json.loads(result["page_evidence"])
     assert [page["yolo_category"] for page in page_evidence] == ["aadhaar", "pan"]

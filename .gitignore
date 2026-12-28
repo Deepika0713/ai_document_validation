@@ -24,6 +24,7 @@ tests/evaluation/dataset/*
 !tests/evaluation/dataset/obstructed/
 !tests/evaluation/dataset/multiple_documents/
 !tests/evaluation/dataset/multi_page/
+tests/evaluation/dataset/manifest.local.csv
 tests/evaluation/dataset/*/*
 !tests/evaluation/dataset/*/.gitkeep
 tests/evaluation/results/*

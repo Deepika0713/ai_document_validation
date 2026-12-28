@@ -25,6 +25,7 @@ class QwenResult:
     available: bool
     detected: DocumentType | None = None
     detected_category: str | None = None
+    detected_category_label: str | None = None
     description_match: bool | None = None
     structure_visible: bool | None = None
     quality_sufficient: bool | None = None
@@ -32,6 +33,7 @@ class QwenResult:
     handwritten_paper: bool | None = None
     cropped: bool | None = None
     obstructed: bool | None = None
+    holder_name_hint: str | None = None
     error: str | None = None
 
 
@@ -245,6 +247,16 @@ def _resize_for_model(image: np.ndarray):
     return rgb
 
 
+# Canonical categories Qwen may return; open-ended to support general documents.
+_QWEN_KNOWN_CATEGORIES = {
+    "AADHAAR", "PAN", "VOTER_ID", "DRIVING_LICENCE", "PASSPORT",
+    "INCOME_CERTIFICATE", "CASTE_CERTIFICATE", "RESIDENCE_CERTIFICATE",
+    "DOMICILE_CERTIFICATE", "BIRTH_CERTIFICATE", "DEATH_CERTIFICATE",
+    "COMMUNITY_CERTIFICATE", "DISABILITY_CERTIFICATE", "EDUCATIONAL_CERTIFICATE",
+    "GOVERNMENT_CERTIFICATE", "OTHER", "UNKNOWN",
+}
+
+
 def _parse_response(answer: str) -> QwenResult:
     match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
     if not match:
@@ -253,7 +265,6 @@ def _parse_response(answer: str) -> QwenResult:
     if not isinstance(payload, dict):
         raise ValueError("Qwen returned a non-object JSON value.")
 
-    categories = {"AADHAAR", "PAN", "VOTER_ID", "OTHER", "UNKNOWN"}
     category = str(payload.get("document_category", "")).upper()
     quality = str(payload.get("image_quality", "")).upper()
     boolean_fields = (
@@ -264,9 +275,14 @@ def _parse_response(answer: str) -> QwenResult:
         "obstructed",
     )
     description_match = payload.get("requested_category_matches")
+    holder_name_hint = payload.get("holder_name")
+    # Accept any non-empty category string; unknown ones map to OTHER
+    if not category:
+        category = "UNKNOWN"
+    if category not in _QWEN_KNOWN_CATEGORIES:
+        category = "OTHER"
     if (
-        category not in categories
-        or quality not in {"SUFFICIENT", "INSUFFICIENT"}
+        quality not in {"SUFFICIENT", "INSUFFICIENT"}
         or any(not isinstance(payload.get(field), bool) for field in boolean_fields)
         or (
             description_match is not None
@@ -276,10 +292,14 @@ def _parse_response(answer: str) -> QwenResult:
         raise ValueError("Qwen JSON fields did not match the required schema.")
 
     document_types = {item.value: item for item in DocumentType}
+    # holder_name_hint must be a non-empty string or None
+    if not isinstance(holder_name_hint, str) or not holder_name_hint.strip():
+        holder_name_hint = None
     return QwenResult(
         available=True,
         detected=document_types.get(category),
         detected_category=category,
+        detected_category_label=category,
         description_match=description_match,
         structure_visible=payload["layout_consistent"],
         quality_sufficient=quality == "SUFFICIENT",
@@ -287,6 +307,7 @@ def _parse_response(answer: str) -> QwenResult:
         handwritten_paper=payload["handwritten_paper"],
         cropped=payload["cropped"],
         obstructed=payload["obstructed"],
+        holder_name_hint=holder_name_hint,
     )
 
 
@@ -299,7 +320,7 @@ def _memory_failure_result() -> QwenResult:
     return QwenResult(available=False, error=_last_error)
 
 
-def analyze_with_qwen(image: np.ndarray, description: str) -> QwenResult:
+def analyze_with_qwen(image: np.ndarray, description: str, holder_name: str = "") -> QwenResult:
     global _last_error
     if not settings.qwen_enabled:
         return QwenResult(available=False, error="Qwen2.5-VL is disabled.")
@@ -313,18 +334,31 @@ def analyze_with_qwen(image: np.ndarray, description: str) -> QwenResult:
 
         processor, model = _get_model()
         resized_image = _resize_for_model(image)
+        name_instruction = (
+            f" If a holder, applicant, beneficiary, or student name field is clearly visible "
+            f"and readable, return it as holder_name (string); otherwise omit or set null. "
+            f"Do not return issuing officer, authority, or signatory names as holder_name."
+            if holder_name
+            else ""
+        )
         prompt = (
             "Assess only visible evidence in this image for consistency with the requested "
-            "Indian identity-document category. Do not identify a person, transcribe identity "
+            "Indian government document category. Do not identify a person, transcribe identity "
             "numbers, infer hidden information, or certify government authenticity. Decide "
-            "whether the page appears to be a printed identity card or handwritten ordinary "
-            "paper, whether its layout is consistent with that category, whether image quality "
-            "is sufficient, and whether it is cropped or obstructed. Return one JSON object "
-            "only with keys: document_category (AADHAAR, PAN, VOTER_ID, OTHER, UNKNOWN), "
+            "whether the page appears to be a printed document or handwritten ordinary paper, "
+            "whether its layout is consistent with that category, whether image quality is "
+            "sufficient, and whether it is cropped or obstructed. Return one JSON object only "
+            "with keys: document_category (AADHAAR, PAN, VOTER_ID, DRIVING_LICENCE, PASSPORT, "
+            "INCOME_CERTIFICATE, CASTE_CERTIFICATE, RESIDENCE_CERTIFICATE, "
+            "DOMICILE_CERTIFICATE, BIRTH_CERTIFICATE, DEATH_CERTIFICATE, "
+            "COMMUNITY_CERTIFICATE, DISABILITY_CERTIFICATE, EDUCATIONAL_CERTIFICATE, "
+            "GOVERNMENT_CERTIFICATE, OTHER, or UNKNOWN), "
             "printed_identity_card (boolean), handwritten_paper (boolean), "
             "layout_consistent (boolean), image_quality (SUFFICIENT or INSUFFICIENT), "
             "cropped (boolean), obstructed (boolean), "
-            "requested_category_matches (true, false, or null). Requested category: "
+            "requested_category_matches (true, false, or null)."
+            + name_instruction
+            + " Requested category: "
             + description
         )
         messages = [
@@ -364,6 +398,7 @@ def analyze_with_qwen(image: np.ndarray, description: str) -> QwenResult:
         result = _parse_response(answer)
         _last_error = None
         return result
+
     except MemoryError:
         return _memory_failure_result()
     except QwenResourceError as exc:

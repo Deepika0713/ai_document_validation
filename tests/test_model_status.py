@@ -83,7 +83,7 @@ def test_model_health_endpoint_keeps_existing_validation_contract(monkeypatch):
     request_schema = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
     referenced_schema = schema["components"]["schemas"][request_schema["$ref"].rsplit("/", 1)[-1]]
 
-    assert set(referenced_schema["properties"]) == {"description", "file"}
+    assert set(referenced_schema["properties"]) == {"description", "holder_name", "file"}
     assert client.get("/health/models").status_code == 200
 
 

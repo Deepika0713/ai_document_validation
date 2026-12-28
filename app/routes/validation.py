@@ -16,6 +16,7 @@ router = APIRouter(prefix="/api", tags=["document validation"])
 @router.post("/validate-document")
 async def validate_document_endpoint(
     description: str = Form(..., min_length=1, max_length=500),
+    holder_name: str = Form(..., min_length=1, max_length=200),
     file: UploadFile = File(...),
 ) -> ValidationResponse:
     try:
@@ -24,7 +25,9 @@ async def validate_document_endpoint(
                 f"File exceeds the {settings.max_file_size_mb} MB size limit."
             )
         data = await file.read()
-        return validate_document(description, file.filename or "", file.content_type, data)
+        return validate_document(
+            description, holder_name, file.filename or "", file.content_type, data
+        )
     except UnsupportedDocumentDescription as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except FileTooLargeError as exc:
