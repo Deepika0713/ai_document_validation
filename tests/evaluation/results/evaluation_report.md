@@ -1,5 +1,7 @@
 # Evaluation report
 
+> Historical results from the pre-VLM image-classification pipeline. These metrics are not representative of the current VLM implementation; rerun the evaluator before using performance claims.
+
 - Evaluation cases: **95**
 - Unique documents: **48**
 - Labelled authorised/masked documents: **48**

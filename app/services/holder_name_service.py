@@ -92,27 +92,30 @@ def _tokens_match(supplied: list[str], candidate: list[str]) -> bool:
     """Conservative token-level fuzzy match.
 
     Rules:
-    - At least 2 tokens must match (or all tokens if fewer than 2 supplied).
-    - Each supplied token must find a sufficiently similar candidate token.
-    - A single common word (e.g. "kumar", "singh") is not sufficient.
+    - For 1-token names: that token must match.
+    - For 2-token names: at least 1 token must match (OCR may split/merge).
+    - For 3+ token names: at least 2 tokens must match.
     - Initials are matched if the candidate token starts with the initial.
     """
     if not supplied or not candidate:
         return False
-    min_matches = max(2, len(supplied)) if len(supplied) >= 2 else len(supplied)
+    if len(supplied) == 1:
+        min_matches = 1
+    elif len(supplied) == 2:
+        min_matches = 1
+    else:
+        min_matches = 2
     matched = 0
     for sup_tok in supplied:
         best = 0.0
         for cand_tok in candidate:
-            # Initial match: single letter matches first letter of candidate token
             if len(sup_tok) == 1 and cand_tok.startswith(sup_tok):
                 best = 1.0
                 break
             sim = _token_similarity(sup_tok, cand_tok)
             if sim > best:
                 best = sim
-        # Threshold: exact or near-exact (allows 1 OCR char error in longer tokens)
-        threshold = 0.85 if len(sup_tok) >= 4 else 1.0
+        threshold = 0.82 if len(sup_tok) >= 4 else 1.0
         if best >= threshold:
             matched += 1
     return matched >= min_matches
@@ -146,13 +149,16 @@ def _extract_candidate_names(lines: list[OCRLine]) -> list[str]:
                 break
 
     if not candidates:
-        # Fallback: return all non-authority, non-label lines that look like names
-        # (2–5 words, mostly alphabetic)
+        # Fallback: lines that look like names (2–4 words, all alphabetic, no digits)
         for text in texts:
             if _is_authority_line(text):
                 continue
             words = text.strip().split()
-            if 2 <= len(words) <= 5 and sum(w.isalpha() for w in words) >= len(words) - 1:
+            if (
+                2 <= len(words) <= 4
+                and all(w.isalpha() for w in words)
+                and not re.search(r"\d", text)
+            ):
                 candidates.append(text.strip())
 
     return candidates
@@ -188,10 +194,6 @@ def check_holder_name(
 
     candidates = _extract_candidate_names(lines)
 
-    # Include VLM hint as an additional candidate (corroborative only)
-    if vlm_name_hint:
-        candidates.append(vlm_name_hint)
-
     if not candidates:
         return NameCheckResult(
             HolderNameStatus.UNABLE_TO_VERIFY,
@@ -200,26 +202,37 @@ def check_holder_name(
         )
 
     # Check each candidate
-    match_found = False
-    mismatch_found = False
+    match_count = 0
+    mismatch_count = 0
     for candidate in candidates:
         cand_tokens = _tokens(candidate)
         if not cand_tokens:
             continue
         if _tokens_match(supplied_tokens, cand_tokens):
-            match_found = True
-        else:
-            # Only count as mismatch if the candidate has enough tokens to be a real name
-            if len(cand_tokens) >= 2:
-                mismatch_found = True
+            match_count += 1
+        elif len(cand_tokens) >= 2:
+            mismatch_count += 1
 
-    if match_found:
+    if match_count > 0:
+        if vlm_name_hint and not _tokens_match(
+            supplied_tokens, _tokens(vlm_name_hint)
+        ):
+            return NameCheckResult(
+                HolderNameStatus.UNABLE_TO_VERIFY,
+                None,
+                "OCR and VLM holder-name evidence conflict.",
+            )
         return NameCheckResult(
             HolderNameStatus.MATCH,
             True,
             "Supplied name is consistent with the identified holder name field.",
         )
-    if mismatch_found:
+    # Only declare MISMATCH if labelled candidates were found (via holder label)
+    # OR a majority of fallback candidates disagree
+    labelled_count = mismatch_count + match_count
+    if mismatch_count > 0 and (
+        labelled_count <= 2 or mismatch_count >= labelled_count // 2
+    ):
         return NameCheckResult(
             HolderNameStatus.MISMATCH,
             False,

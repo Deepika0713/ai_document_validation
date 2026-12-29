@@ -1,12 +1,11 @@
 import importlib
 from importlib import metadata
 from importlib.util import find_spec
-from pathlib import Path
 
 import cv2
 
 from app.config import settings
-from app.services import ocr_service, qwen_service, visual_classifier_service
+from app.services import ocr_service, qwen_service
 
 
 def _module_available(name: str) -> bool:
@@ -56,54 +55,6 @@ def _is_initialized(loader) -> bool:
         return False
 
 
-def _yolo_status() -> dict[str, object]:
-    if not _module_available("ultralytics") or not _module_available("torch"):
-        return {
-            "available": False,
-            "initialized": False,
-            "error": "Ultralytics or PyTorch is not installed.",
-        }
-    if not Path(settings.yolo_model_path).is_file():
-        return {
-            "available": False,
-            "initialized": False,
-            "error": "Configured YOLO weights are unavailable.",
-        }
-    try:
-        model = visual_classifier_service._load_model(settings.yolo_model_path)
-        names = visual_classifier_service._class_names(model)
-        required = {"aadhaar", "other", "pan", "voter"}
-        if getattr(model, "task", None) != "classify" or not required.issubset(
-            set(names.values())
-        ):
-            return {
-                "available": False,
-                "initialized": _is_initialized(visual_classifier_service._load_model),
-                "error": "YOLO weights have an incompatible task or class mapping.",
-            }
-        return {
-            "available": True,
-            "initialized": True,
-            "error": (
-                "YOLO classification inference previously failed."
-                if visual_classifier_service.get_last_error()
-                else None
-            ),
-        }
-    except (ImportError, ModuleNotFoundError):
-        return {
-            "available": False,
-            "initialized": False,
-            "error": "Ultralytics or PyTorch could not be initialized.",
-        }
-    except Exception:
-        return {
-            "available": False,
-            "initialized": _is_initialized(visual_classifier_service._load_model),
-            "error": "YOLO classifier could not be loaded.",
-        }
-
-
 def _ocr_status(
     paddleocr_available: bool | None = None,
     paddlepaddle_available: bool | None = None,
@@ -127,16 +78,24 @@ def _ocr_status(
     }
 
 
-def _qwen_status() -> dict[str, object]:
-    dependencies_available = all(
+def _qwen_status(pytorch_available: bool | None = None) -> dict[str, object]:
+    if pytorch_available is None:
+        pytorch_available = bool(_package_status("torch", "torch")["available"])
+    qwen_dependencies_available = all(
         _module_available(name)
-        for name in ("transformers", "accelerate", "torch", "qwen_vl_utils")
+        for name in ("transformers", "accelerate", "qwen_vl_utils")
     )
+    dependencies_available = pytorch_available and qwen_dependencies_available
     initialized = _is_initialized(qwen_service._load_model)
     error = qwen_service.get_last_error()
     resources = qwen_service.resource_status()
     if not settings.qwen_enabled:
         error = "Qwen2.5-VL is disabled."
+    elif not pytorch_available:
+        error = (
+            "PyTorch could not be imported in the active runtime. Restart the API so "
+            "Torch initializes before PaddleOCR."
+        )
     elif not dependencies_available:
         error = "Qwen2.5-VL dependencies are not installed."
     elif (
@@ -226,13 +185,14 @@ def get_model_status() -> dict[str, object]:
             "distribution": "opencv-python-headless",
         },
         "pytorch": pytorch,
-        "yolo_classifier": _yolo_status(),
         "paddleocr": {
             **paddleocr,
             "engine_initialized": _is_initialized(ocr_service._create_engine),
         },
         "paddlepaddle": paddlepaddle,
         "ocr": ocr,
-        "qwen2_5_vl": _qwen_status(),
+        "qwen2_5_vl": _qwen_status(
+            pytorch_available=bool(pytorch["available"])
+        ),
         "runtime": _runtime_status(),
     }

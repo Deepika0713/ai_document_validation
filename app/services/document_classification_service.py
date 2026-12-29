@@ -7,9 +7,7 @@ import numpy as np
 from app.services.ocr_service import OCRLine
 
 
-# OCR indicator groups for YOLO-supported identity card types.
-# For general certificates, OCR classification is not attempted here;
-# VLM and description matching handle those.
+# OCR indicator groups for corroborating VLM document classification.
 _INDICATORS = {
     "AADHAAR": (
         (r"\baadhaar\b|\baadhar\b",),

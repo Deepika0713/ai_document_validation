@@ -17,6 +17,7 @@ from app.schemas.validation_schema import DocumentType
 QWEN_MODEL_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
 _last_error: str | None = None
 _memory_failure = False
+_torch_import_error: str | None = None
 _model_load_lock = threading.Lock()
 
 
@@ -29,7 +30,7 @@ class QwenResult:
     description_match: bool | None = None
     structure_visible: bool | None = None
     quality_sufficient: bool | None = None
-    printed_identity_card: bool | None = None
+    printed_document: bool | None = None
     handwritten_paper: bool | None = None
     cropped: bool | None = None
     obstructed: bool | None = None
@@ -42,6 +43,14 @@ class QwenResourceError(RuntimeError):
 
 
 def available_ram_gb() -> float | None:
+    # Try psutil first (cross-platform, most reliable)
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1024**3)
+    except ImportError:
+        pass
+
+    # Linux: /proc/meminfo
     try:
         with open("/proc/meminfo", encoding="ascii") as memory_info:
             for line in memory_info:
@@ -50,6 +59,7 @@ def available_ram_gb() -> float | None:
     except (OSError, ValueError, IndexError):
         pass
 
+    # POSIX fallback
     try:
         page_size = os.sysconf("SC_PAGE_SIZE")
         available_pages = os.sysconf("SC_AVPHYS_PAGES")
@@ -199,22 +209,25 @@ def _load_model():
         Qwen2_5_VLForConditionalGeneration,
     )
 
-    dtype = torch.float16 if device.startswith("cuda") else torch.float32
+    dtype = torch.float16 if device.startswith("cuda") else torch.bfloat16
     local_files_only = not settings.qwen_allow_download
     config = AutoConfig.from_pretrained(
         source, local_files_only=local_files_only
     )
     text_config = getattr(config, "text_config", None)
+    # hidden_size and num_hidden_layers may be on config directly or on text_config
+    hidden_size = getattr(config, "hidden_size", None) or getattr(text_config, "hidden_size", None)
+    num_layers = getattr(config, "num_hidden_layers", None) or getattr(text_config, "num_hidden_layers", None)
     if (
         getattr(config, "model_type", None) != "qwen2_5_vl"
-        or getattr(text_config, "hidden_size", None) != 2048
-        or getattr(text_config, "num_hidden_layers", None) != 36
+        or hidden_size != 2048
+        or num_layers != 36
     ):
         raise QwenResourceError(
             "Configured weights are not the Qwen2.5-VL-3B architecture."
         )
     processor = AutoProcessor.from_pretrained(
-        source, local_files_only=local_files_only
+        source, local_files_only=local_files_only, use_fast=True
     )
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         source,
@@ -234,6 +247,29 @@ def _get_model():
                 "Qwen inference was disabled after an out-of-memory failure."
             )
         return _load_model()
+
+
+def _import_torch():
+    import torch
+
+    return torch
+
+
+def prepare_torch_runtime() -> bool:
+    global _last_error, _torch_import_error
+    if not settings.qwen_enabled:
+        return True
+    if _torch_import_error is not None:
+        return False
+    try:
+        _import_torch()
+    except Exception:
+        _torch_import_error = (
+            "PyTorch could not be imported in the active runtime."
+        )
+        _last_error = _torch_import_error
+        return False
+    return True
 
 
 def _resize_for_model(image: np.ndarray):
@@ -268,7 +304,7 @@ def _parse_response(answer: str) -> QwenResult:
     category = str(payload.get("document_category", "")).upper()
     quality = str(payload.get("image_quality", "")).upper()
     boolean_fields = (
-        "printed_identity_card",
+        "printed_document",
         "handwritten_paper",
         "layout_consistent",
         "cropped",
@@ -303,7 +339,7 @@ def _parse_response(answer: str) -> QwenResult:
         description_match=description_match,
         structure_visible=payload["layout_consistent"],
         quality_sufficient=quality == "SUFFICIENT",
-        printed_identity_card=payload["printed_identity_card"],
+        printed_document=payload["printed_document"],
         handwritten_paper=payload["handwritten_paper"],
         cropped=payload["cropped"],
         obstructed=payload["obstructed"],
@@ -324,11 +360,15 @@ def analyze_with_qwen(image: np.ndarray, description: str, holder_name: str = ""
     global _last_error
     if not settings.qwen_enabled:
         return QwenResult(available=False, error="Qwen2.5-VL is disabled.")
+    if not prepare_torch_runtime():
+        return QwenResult(available=False, error=_torch_import_error)
 
     started_at = time.monotonic()
     try:
         source = _model_source()
-        _check_resources(source)
+        # Only check resources if the model is not yet loaded; once loaded, skip RAM re-check
+        if _load_model.cache_info().currsize == 0:
+            _check_resources(source)
         import torch
         from qwen_vl_utils import process_vision_info
 
@@ -353,7 +393,7 @@ def analyze_with_qwen(image: np.ndarray, description: str, holder_name: str = ""
             "DOMICILE_CERTIFICATE, BIRTH_CERTIFICATE, DEATH_CERTIFICATE, "
             "COMMUNITY_CERTIFICATE, DISABILITY_CERTIFICATE, EDUCATIONAL_CERTIFICATE, "
             "GOVERNMENT_CERTIFICATE, OTHER, or UNKNOWN), "
-            "printed_identity_card (boolean), handwritten_paper (boolean), "
+            "printed_document (boolean), handwritten_paper (boolean), "
             "layout_consistent (boolean), image_quality (SUFFICIENT or INSUFFICIENT), "
             "cropped (boolean), obstructed (boolean), "
             "requested_category_matches (true, false, or null)."
@@ -435,9 +475,10 @@ def get_last_error() -> str | None:
 
 
 def reset_model_state() -> None:
-    global _last_error, _memory_failure
+    global _last_error, _memory_failure, _torch_import_error
     with _model_load_lock:
         _load_model.cache_clear()
         _last_error = None
         _memory_failure = False
+        _torch_import_error = None
     gc.collect()

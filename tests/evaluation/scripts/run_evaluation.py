@@ -9,7 +9,6 @@ import json
 import sys
 import time
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -25,7 +24,7 @@ from app.services import (
     image_preprocessing_service,
     image_quality_service,
     ocr_service,
-    visual_classifier_service,
+    qwen_service,
 )
 
 DATASET_ROOT = ROOT / "tests" / "evaluation" / "dataset"
@@ -66,8 +65,7 @@ RESULT_FIELDS = [
     "source_type",
     "prediction",
     "detected_category",
-    "classifier_category",
-    "classifier_confidence",
+    "vlm_category",
     "ocr_evidence_status",
     "image_quality_status",
     "page_evidence",
@@ -103,7 +101,7 @@ def _sample_path(dataset_root: Path, filename: str) -> Path:
     return path
 
 
-def _expected_category_for_classifier(category: str) -> str:
+def _expected_category_for_vlm(category: str) -> str:
     if category == "mixed":
         return "MULTIPLE"
     return "other" if category == "handwritten" else category
@@ -136,35 +134,37 @@ def _sample_error(sample: dict[str, str], dataset_root: Path) -> str | None:
     return None
 
 
-def _captured_category(results: list[Any]) -> tuple[str, float | None]:
+def _captured_category(results: list[Any]) -> str:
     labels = {
-        str(result.label).lower()
+        {
+            "AADHAAR": "aadhaar",
+            "PAN": "pan",
+            "VOTER_ID": "voter",
+        }.get(
+            str(result.detected_category_label or result.detected_category).upper(),
+            "other",
+        )
         for result in results
-        if result.available and result.label
+        if result.available and (result.detected_category_label or result.detected_category)
     }
-    confidences = [
-        float(result.confidence)
-        for result in results
-        if result.available and result.confidence is not None
-    ]
     if not labels:
-        return "UNAVAILABLE", max(confidences, default=None)
+        return "UNAVAILABLE"
     if len(labels) > 1:
-        return "MULTIPLE", max(confidences, default=None)
-    return next(iter(labels)), max(confidences, default=None)
+        return "MULTIPLE"
+    return next(iter(labels))
 
 
 def _page_evidence(
     page_order: list[int],
     quality_results: dict[int, Any],
     ocr_results: dict[int, Any],
-    classifier_results: dict[int, Any],
+    vlm_results: dict[int, Any],
 ) -> list[dict[str, Any]]:
     pages = []
     for page_index in page_order:
         quality = quality_results.get(page_index)
         ocr = ocr_results.get(page_index)
-        classifier = classifier_results.get(page_index)
+        vlm = vlm_results.get(page_index)
         pages.append(
             {
                 "page": page_index + 1,
@@ -178,17 +178,12 @@ def _page_evidence(
                     if ocr and ocr.available
                     else "UNAVAILABLE"
                 ),
-                "yolo_category": (
-                    classifier.label.lower()
-                    if classifier and classifier.available and classifier.label
+                "vlm_category": (
+                    str(vlm.detected_category_label or vlm.detected_category).lower()
+                    if vlm
+                    and vlm.available
+                    and (vlm.detected_category_label or vlm.detected_category)
                     else "UNAVAILABLE"
-                ),
-                "yolo_confidence": (
-                    round(float(classifier.confidence), 6)
-                    if classifier
-                    and classifier.available
-                    and classifier.confidence is not None
-                    else None
                 ),
             }
         )
@@ -200,7 +195,6 @@ def _evaluate_sample(
     sample: dict[str, str],
     dataset_root: Path,
     sample_id: int,
-    capture_classifier: bool = True,
 ):
     filename = sample.get("filename", "")
     base_record = {
@@ -213,8 +207,7 @@ def _evaluate_sample(
         "source_type": sample.get("source_type", ""),
         "prediction": "ERROR",
         "detected_category": "",
-        "classifier_category": "UNAVAILABLE",
-        "classifier_confidence": "",
+        "vlm_category": "UNAVAILABLE",
         "ocr_evidence_status": "UNAVAILABLE",
         "image_quality_status": "UNAVAILABLE",
         "holder_name_status": "UNAVAILABLE",
@@ -238,11 +231,11 @@ def _evaluate_sample(
     image_pages: dict[int, int] = {}
     quality_results: dict[int, Any] = {}
     ocr_results: dict[int, Any] = {}
-    classifier_results: dict[int, Any] = {}
+    vlm_results: dict[int, Any] = {}
     original_preprocess = image_preprocessing_service.preprocess_image
     original_quality = image_quality_service.analyze_quality
     original_ocr = ocr_service.extract_text
-    original_classifier = visual_classifier_service.classify_document_image
+    original_vlm = qwen_service.analyze_with_qwen
 
     def _page_for(image: Any) -> int:
         return image_pages.get(id(image), page_order[-1] if page_order else 0)
@@ -264,9 +257,9 @@ def _evaluate_sample(
         ocr_results[_page_for(image)] = result
         return result
 
-    def _track_classifier(image: Any):
-        result = original_classifier(image)
-        classifier_results[_page_for(image)] = result
+    def _track_vlm(image: Any, description: str, holder_name: str = ""):
+        result = original_vlm(image, description, holder_name)
+        vlm_results[_page_for(image)] = result
         return result
 
     try:
@@ -281,9 +274,9 @@ def _evaluate_sample(
             ),
             patch.object(ocr_service, "extract_text", side_effect=_track_ocr),
             patch.object(
-                visual_classifier_service,
-                "classify_document_image",
-                side_effect=_track_classifier,
+                qwen_service,
+                "analyze_with_qwen",
+                side_effect=_track_vlm,
             ),
         ):
             response = client.post(
@@ -320,17 +313,15 @@ def _evaluate_sample(
         base_record["holder_name_status"] = str(
             name_check.get("status", "UNAVAILABLE")
         ).upper()
-        if capture_classifier:
-            category, confidence = _captured_category(list(classifier_results.values()))
-            base_record["classifier_category"] = category
-            if confidence is not None:
-                base_record["classifier_confidence"] = round(confidence, 6)
-            base_record["page_evidence"] = json.dumps(
-                _page_evidence(
-                    page_order, quality_results, ocr_results, classifier_results
-                ),
-                sort_keys=True,
-            )
+        base_record["vlm_category"] = _captured_category(
+            list(vlm_results.values())
+        )
+        base_record["page_evidence"] = json.dumps(
+            _page_evidence(
+                page_order, quality_results, ocr_results, vlm_results
+            ),
+            sort_keys=True,
+        )
         return base_record
     except Exception as exc:
         base_record["processing_time_ms"] = round(
@@ -456,8 +447,8 @@ def _decision_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
 def _category_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     labelled = []
     for row in _unique_documents(records):
-        expected = _expected_category_for_classifier(row["expected_category"])
-        predicted = row["classifier_category"] or "UNAVAILABLE"
+        expected = _expected_category_for_vlm(row["expected_category"])
+        predicted = row["vlm_category"] or "UNAVAILABLE"
         labelled.append(
             {"expected": expected, "predicted": predicted}
         )
@@ -520,7 +511,7 @@ def _category_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             "rows_actual_columns_predicted": counts,
         },
         "note": (
-            "handwritten ground truth maps to the model's other class; MULTIPLE and "
+            "handwritten ground truth maps to the VLM's other category; MULTIPLE and "
             "UNAVAILABLE remain explicit predictions."
         ),
     }
@@ -563,26 +554,6 @@ def _per_category(records: list[dict[str, Any]]) -> dict[str, Any]:
             "false_negative_rate": metrics["false_negative_rate"],
         }
     return result
-
-
-def _threshold_summary(threshold: float, records: list[dict[str, Any]]) -> dict[str, Any]:
-    decision = _decision_metrics(records)
-    decisive = [row for row in records if row["prediction"] in {"YES", "NO"}]
-    correct = sum(row["prediction"] == row["expected_result"] for row in decisive)
-    return {
-        "threshold": threshold,
-        "sample_count": len(records),
-        "prediction_count": len(decisive),
-        "correct_predictions": correct,
-        "incorrect_predictions": len(decisive) - correct,
-        "false_positives": decision["false_positive_count"],
-        "false_positive_rate": decision["false_positive_rate"],
-        "false_negatives": decision["false_negative_count"],
-        "false_negative_rate": decision["false_negative_rate"],
-        "uncertain_predictions": decision["uncertain_count"],
-        "errors": decision["error_count"],
-        "accuracy": decision["accuracy"],
-    }
 
 
 def _dataset_counts(
@@ -631,14 +602,12 @@ def _metric(value: float | None) -> str:
 
 def _report(
     records: list[dict[str, Any]],
-    production_threshold: float,
-    thresholds: list[dict[str, Any]],
     evaluation_note: str | None = None,
 ) -> str:
     documents = _unique_documents(records)
     categories, conditions, quality_categories = _dataset_counts(documents)
     metrics = _decision_metrics(records)
-    classifier = _category_metrics(records)
+    vlm_categories = _category_metrics(records)
     quality_metrics = _metrics_by_quality(records)
     source_counts = Counter(row["source_type"].lower() for row in documents)
     real_sample_count = sum(
@@ -675,20 +644,11 @@ def _report(
         f"- Unique documents: **{len(documents)}**",
         f"- Labelled authorised/masked documents: **{real_sample_count}**",
         f"- Synthetic samples: **{source_counts.get('synthetic', 0)}**",
-        f"- Configured production classifier threshold: **{production_threshold:.4f}**",
         f"- Average API processing time: **{_metric(average_time)} ms**",
         "",
     ]
     if evaluation_note:
         lines.extend([f"> {evaluation_note}", ""])
-    if len(thresholds) < 2:
-        lines.extend(
-            [
-                "Only the configured production threshold was evaluated; no comparative "
-                "threshold conclusion can be drawn.",
-                "",
-            ]
-        )
     lines.extend(
         [
         "## Dataset distribution",
@@ -783,20 +743,20 @@ def _report(
                 ],
             ),
             "",
-            "## Raw classifier category performance",
+            "## VLM category performance",
             "",
-            "This is separate from the API decision metric and is based on the classifier class "
+            "This is separate from the API decision metric and is based on the VLM category "
             "for each unique document (the same image may have matching and mismatched description "
             "cases). Mixed-page samples are `MULTIPLE`; unavailable inferences are "
             "`UNAVAILABLE`.",
             "",
-            f"- Category samples: **{classifier['sample_count']}**",
-            f"- Category accuracy: **{_metric(classifier['accuracy'])}**",
-            f"- Category macro precision: **{_metric(classifier['macro_precision'])}**",
-            f"- Category macro recall: **{_metric(classifier['macro_recall'])}**",
-            f"- Category macro F1-score: **{_metric(classifier['macro_f1'])}**",
+            f"- Category samples: **{vlm_categories['sample_count']}**",
+            f"- Category accuracy: **{_metric(vlm_categories['accuracy'])}**",
+            f"- Category macro precision: **{_metric(vlm_categories['macro_precision'])}**",
+            f"- Category macro recall: **{_metric(vlm_categories['macro_recall'])}**",
+            f"- Category macro F1-score: **{_metric(vlm_categories['macro_f1'])}**",
             "",
-            _matrix_table(classifier["confusion_matrix"]),
+            _matrix_table(vlm_categories["confusion_matrix"]),
             "",
             "## Per-document-category API performance",
             "",
@@ -831,39 +791,6 @@ def _report(
                     for category, values in _per_category(records).items()
                 ]
                 or [["No samples", 0, 0, "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", 0, 0]],
-            ),
-            "",
-            "## Threshold comparison",
-            "",
-            _md_table(
-                [
-                    "Threshold",
-                    "Predictions",
-                    "Correct",
-                    "Incorrect",
-                    "False positives",
-                    "FP rate",
-                    "False negatives",
-                    "FN rate",
-                    "Uncertain",
-                    "Errors",
-                ],
-                [
-                    [
-                        f"{row['threshold']:.4f}",
-                        row["prediction_count"],
-                        row["correct_predictions"],
-                        row["incorrect_predictions"],
-                        row["false_positives"],
-                        _metric(row["false_positive_rate"]),
-                        row["false_negatives"],
-                        _metric(row["false_negative_rate"]),
-                        row["uncertain_predictions"],
-                        row["errors"],
-                    ]
-                    for row in thresholds
-                ]
-                or [["No samples", 0, 0, 0, 0, "N/A", 0, "N/A", 0, 0]],
             ),
             "",
             "## False-positive examples",
@@ -915,7 +842,7 @@ def _report(
             "masked, and stratified across document designs, capture conditions, and populations.",
             "- This API checks description consistency, not government issuance or authenticity.",
             "- Review false positives and false negatives manually using authorised samples; do not "
-            "tune the production threshold from a small or non-representative set.",
+            "treat a small or non-representative set as proof of general performance.",
             "- The clear/degraded grouping in this run was assigned by the configured OpenCV quality "
             "gate, not an independent human quality label; all completed images passed that gate.",
             "- This run includes no handwritten, other-document, or degraded-image samples, and Voter "
@@ -948,43 +875,19 @@ def run_evaluation(
     manifest_path: Path,
     dataset_root: Path,
     results_dir: Path,
-    threshold_values: list[float],
 ) -> dict[str, Any]:
     samples = _read_manifest(manifest_path)
-    configured_threshold = visual_classifier_service.settings.classifier_confidence_threshold
-    thresholds = list(dict.fromkeys(round(value, 6) for value in threshold_values))
-    if configured_threshold not in thresholds:
-        thresholds.append(configured_threshold)
-    for value in thresholds:
-        if not 0.0 <= value <= 1.0:
-            raise ValueError("All classifier thresholds must be between 0 and 1.")
-
     results_dir.mkdir(parents=True, exist_ok=True)
-    runs: dict[float, list[dict[str, Any]]] = {}
-    original_settings = visual_classifier_service.settings
-    try:
-        with TestClient(app) as client:
-            for threshold in thresholds:
-                visual_classifier_service.settings = replace(
-                    original_settings, classifier_confidence_threshold=threshold
-                )
-                runs[threshold] = [
-                    _evaluate_sample(
-                        client,
-                        sample,
-                        dataset_root,
-                        sample_id=index,
-                        capture_classifier=threshold == configured_threshold,
-                    )
-                    for index, sample in enumerate(samples, start=1)
-                ]
-    finally:
-        visual_classifier_service.settings = original_settings
-
-    baseline = runs[configured_threshold]
-    threshold_rows = [
-        _threshold_summary(threshold, runs[threshold]) for threshold in thresholds
-    ]
+    with TestClient(app) as client:
+        baseline = [
+            _evaluate_sample(
+                client,
+                sample,
+                dataset_root,
+                sample_id=index,
+            )
+            for index, sample in enumerate(samples, start=1)
+        ]
     unique_documents = _unique_documents(baseline)
     category_counts, condition_counts, quality_category_counts = _dataset_counts(
         unique_documents
@@ -1009,7 +912,6 @@ def run_evaluation(
         "synthetic_sample_count": sum(
             count for source, count in source_counts.items() if source.lower() == "synthetic"
         ),
-        "production_threshold": configured_threshold,
         "category_counts": category_counts,
         "condition_counts": condition_counts,
         "quality_category_counts": quality_category_counts,
@@ -1017,16 +919,10 @@ def run_evaluation(
         "quality_category_metrics": _metrics_by_quality(baseline),
         "category_classification": _category_metrics(baseline),
         "per_document_category": _per_category(baseline),
-        "threshold_comparison": threshold_rows,
         "records": baseline,
     }
     _write_csv(results_dir / "predictions.csv", RESULT_FIELDS, baseline)
     _write_csv(results_dir / "evaluation_results.csv", RESULT_FIELDS, baseline)
-    _write_csv(
-        results_dir / "threshold_comparison.csv",
-        list(threshold_rows[0]) if threshold_rows else ["threshold"],
-        threshold_rows,
-    )
     decision_matrix = document["decision_metrics"]["confusion_matrix"]
     category_matrix = document["category_classification"]["confusion_matrix"]
     _write_csv(
@@ -1063,20 +959,10 @@ def run_evaluation(
         encoding="utf-8",
     )
     (results_dir / "evaluation_report.md").write_text(
-        _report(baseline, configured_threshold, threshold_rows),
+        _report(baseline),
         encoding="utf-8",
     )
     return document
-
-
-def _parse_thresholds(value: str) -> list[float]:
-    try:
-        thresholds = [float(item.strip()) for item in value.split(",") if item.strip()]
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("thresholds must be comma-separated numbers") from exc
-    if not thresholds or any(not 0 <= item <= 1 for item in thresholds):
-        raise argparse.ArgumentTypeError("provide one or more thresholds between 0 and 1")
-    return thresholds
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1084,18 +970,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, default=DATASET_ROOT / "manifest.csv")
     parser.add_argument("--dataset-root", type=Path, default=DATASET_ROOT)
     parser.add_argument("--results-dir", type=Path, default=RESULTS_ROOT)
-    parser.add_argument(
-        "--thresholds",
-        type=_parse_thresholds,
-        default=_parse_thresholds("0.35,0.5,0.65,0.75,0.85"),
-    )
     args = parser.parse_args(argv)
     try:
         result = run_evaluation(
             args.manifest.resolve(),
             args.dataset_root.resolve(),
             args.results_dir.resolve(),
-            args.thresholds,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

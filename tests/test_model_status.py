@@ -1,19 +1,16 @@
 import sys
 import types
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import settings
 from app.main import app
-from app.services import model_status_service, ocr_service, visual_classifier_service
+from app.services import model_status_service, ocr_service
 
 
 client = TestClient(app)
-MODEL_PATH = Path(__file__).parents[1] / "app" / "models" / "best.pt"
 
 
 def test_model_health_reports_runtime_and_optional_integrations(monkeypatch):
@@ -31,12 +28,6 @@ def test_model_health_reports_runtime_and_optional_integrations(monkeypatch):
         return original_package_status(module_name, distribution_name)
 
     monkeypatch.setattr(model_status_service, "_package_status", package_status)
-    monkeypatch.setattr(
-        model_status_service,
-        "settings",
-        replace(model_status_service.settings, yolo_model_path="/private/model/best.pt"),
-    )
-
     response = client.get("/health/models")
 
     assert response.status_code == 200
@@ -44,40 +35,14 @@ def test_model_health_reports_runtime_and_optional_integrations(monkeypatch):
     assert status["opencv"]["available"] is True
     assert status["opencv"]["distribution"] == "opencv-python-headless"
     assert {"pytorch", "paddleocr", "paddlepaddle", "ocr"} <= status.keys()
-    assert status["yolo_classifier"]["available"] is False
+    assert "qwen2_5_vl" in status
     assert status["ocr"]["available"] is False
     assert status["qwen2_5_vl"]["available"] is False
     assert status["runtime"]["device"] == "cpu"
-    assert "/private/model" not in response.text
     assert client.get("/health").json() == {"status": "ok"}
 
 
-def test_model_health_sanitizes_yolo_load_failures(monkeypatch):
-    monkeypatch.setattr(model_status_service, "_module_available", lambda name: name != "")
-    monkeypatch.setattr(
-        model_status_service,
-        "settings",
-        replace(model_status_service.settings, yolo_model_path=str(MODEL_PATH)),
-    )
-
-    def fail_loading(path):
-        raise RuntimeError(f"failed to load {path}")
-
-    monkeypatch.setattr(model_status_service.visual_classifier_service, "_load_model", fail_loading)
-    status = model_status_service.get_model_status()["yolo_classifier"]
-
-    assert status["available"] is False
-    assert status["error"] == "YOLO classifier could not be loaded."
-    assert str(MODEL_PATH) not in str(status)
-
-
-def test_model_health_endpoint_keeps_existing_validation_contract(monkeypatch):
-    monkeypatch.setattr(
-        model_status_service,
-        "_yolo_status",
-        lambda: {"available": False, "initialized": False, "error": "not installed"},
-    )
-
+def test_model_health_endpoint_keeps_existing_validation_contract():
     schema = app.openapi()
     operation = schema["paths"]["/api/validate-document"]["post"]
     request_schema = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
@@ -182,6 +147,40 @@ def test_qwen_health_reports_insufficient_memory_without_loading(monkeypatch):
     assert status["initialized"] is False
 
 
+def test_qwen_health_reports_unimportable_torch(monkeypatch):
+    monkeypatch.setattr(model_status_service, "_module_available", lambda name: True)
+    monkeypatch.setattr(
+        model_status_service,
+        "_package_status",
+        lambda module, distribution: {
+            "available": module != "torch",
+            "initialized": module != "torch",
+            "version": None if module == "torch" else "test",
+            "error": "Package could not be imported in the active runtime."
+            if module == "torch"
+            else None,
+        },
+    )
+    monkeypatch.setattr(
+        model_status_service,
+        "settings",
+        replace(model_status_service.settings, qwen_enabled=True),
+    )
+    monkeypatch.setattr(
+        model_status_service.qwen_service,
+        "settings",
+        replace(model_status_service.qwen_service.settings, qwen_enabled=True),
+    )
+
+    status = model_status_service._qwen_status()
+
+    assert status["dependencies_available"] is False
+    assert status["error"] == (
+        "PyTorch could not be imported in the active runtime. Restart the API so "
+        "Torch initializes before PaddleOCR."
+    )
+
+
 def test_ocr_initialization_failure_does_not_expose_exception(monkeypatch):
     def fail_initialization():
         raise RuntimeError("sensitive file path or extracted data")
@@ -193,32 +192,3 @@ def test_ocr_initialization_failure_does_not_expose_exception(monkeypatch):
     assert result.error == "OCR inference failed."
     assert ocr_service.get_last_error() == "OCR initialization or inference failed."
     assert "sensitive" not in str(result)
-
-
-def test_yolo_inference_failure_is_handled(monkeypatch):
-    class FakeModel:
-        task = "classify"
-        names = {0: "aadhaar", 1: "other", 2: "pan", 3: "voter"}
-
-        def predict(self, **_kwargs):
-            raise RuntimeError(f"private model failure detail: {_kwargs!r}")
-
-    monkeypatch.setattr(
-        visual_classifier_service,
-        "settings",
-        replace(settings, yolo_model_path=str(MODEL_PATH)),
-    )
-    monkeypatch.setattr(
-        visual_classifier_service,
-        "_load_model",
-        lambda model_path: FakeModel() if model_path == str(MODEL_PATH) else None,
-    )
-
-    result = visual_classifier_service.classify_document_image(
-        np.zeros((224, 224, 3), dtype=np.uint8)
-    )
-
-    assert result.available is False
-    assert result.error == "YOLO classification inference failed."
-    assert visual_classifier_service.get_last_error() == result.error
-    assert "private" not in str(result)

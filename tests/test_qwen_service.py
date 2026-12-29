@@ -25,7 +25,7 @@ def _response(
     *,
     document_category="AADHAAR",
     requested_category_matches=True,
-    printed_identity_card=True,
+    printed_document=True,
     handwritten_paper=False,
     layout_consistent=True,
     image_quality="SUFFICIENT",
@@ -35,7 +35,7 @@ def _response(
 ):
     payload = {
         "document_category": document_category,
-        "printed_identity_card": printed_identity_card,
+        "printed_document": printed_document,
         "handwritten_paper": handwritten_paper,
         "layout_consistent": layout_consistent,
         "image_quality": image_quality,
@@ -146,6 +146,22 @@ def test_disabled_qwen_never_attempts_model_loading(monkeypatch):
     assert result.error == "Qwen2.5-VL is disabled."
 
 
+def test_torch_import_failure_is_reported_before_model_loading(monkeypatch, tmp_path):
+    _configure_qwen(monkeypatch, tmp_path)
+
+    def fail_import():
+        raise OSError("synthetic Windows DLL failure")
+
+    monkeypatch.setattr(qwen_service, "_import_torch", fail_import)
+    result = qwen_service.analyze_with_qwen(
+        np.zeros((300, 400, 3), dtype=np.uint8), "Aadhaar"
+    )
+
+    assert result.available is False
+    assert result.error == "PyTorch could not be imported in the active runtime."
+    assert "synthetic" not in result.error
+
+
 def test_qwen_is_disabled_by_default(monkeypatch):
     for variable in (
         "ENABLE_QWEN",
@@ -187,18 +203,27 @@ def test_successful_local_cpu_initialization_and_structured_inference(
     assert result.available is True
     assert result.detected.value == "AADHAAR"
     assert result.description_match is True
-    assert result.printed_identity_card is True
+    assert result.printed_document is True
     assert result.handwritten_paper is False
     assert ("image_size", (128, 57)) in calls
     processor_load = next(call for call in calls if call[0] == "processor_load")
     model_load = next(call for call in calls if call[0] == "model_load")
     assert processor_load[2]["local_files_only"] is True
+    assert processor_load[2]["use_fast"] is True
     assert model_load[2]["local_files_only"] is True
     assert model_load[2]["device_map"] == "cpu"
-    assert model_load[2]["torch_dtype"] == torch.float32
+    assert model_load[2]["torch_dtype"] == torch.bfloat16
     generate_call = next(call for call in calls if call[0] == "generate")
     assert generate_call[1]["max_new_tokens"] == 32
     assert generate_call[1]["max_time"] == 10
+
+
+def test_default_generation_limit_is_bounded(monkeypatch):
+    monkeypatch.delenv("QWEN_MAX_NEW_TOKENS", raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.qwen_max_new_tokens == 96
 
 
 def test_missing_local_weights_fail_without_enabling_downloads(monkeypatch):

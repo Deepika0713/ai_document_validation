@@ -2,7 +2,6 @@ import cv2
 import numpy as np
 import pymupdf
 import pytest
-from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -18,8 +17,8 @@ from app.services.file_service import FileProcessingError, TooManyPagesError, pr
 from app.services.image_preprocessing_service import preprocess_image
 from app.services.image_quality_service import analyze_quality
 from app.services.ocr_service import OCRLine, OCRResult
+from app.services.qwen_service import QwenResult
 from app.services.validation_service import validate_document
-from app.services.visual_classifier_service import ClassifierResult
 
 client = TestClient(app)
 
@@ -50,14 +49,21 @@ def _quality_ok():
     return QualityResult(True, 100, 480, 320, 220, 30, [])
 
 
-def _classifier(label, category_str, confidence=0.95):
-    return ClassifierResult(
-        available=True,
-        label=label,
-        document_type=category_str,
-        confidence=confidence,
-        confident=True,
-    )
+def _vlm(category, description_match=True, **overrides):
+    values = {
+        "available": True,
+        "detected_category": category,
+        "detected_category_label": category,
+        "description_match": description_match,
+        "structure_visible": True,
+        "quality_sufficient": True,
+        "printed_document": True,
+        "handwritten_paper": False,
+        "cropped": False,
+        "obstructed": False,
+    }
+    values.update(overrides)
+    return QwenResult(**values)
 
 
 # ---------------------------------------------------------------------------
@@ -107,101 +113,9 @@ def test_document_type_requires_multiple_indicators():
     (["Permanent Account Number", "Income Tax Department"], "PAN"),
     (["Election Commission of India", "EPIC"], "VOTER_ID"),
 ])
-def test_classifier_supports_each_document_category(text, expected):
+def test_ocr_type_evidence_supports_id_document_categories(text, expected):
     lines = [OCRLine(value, 0.99, []) for value in text]
     assert classify_from_text(lines).detected == expected
-
-
-# ---------------------------------------------------------------------------
-# YOLO classifier
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize(("index", "label", "expected"), [
-    (0, "aadhaar", "AADHAAR"),
-    (1, "other", None),
-    (2, "pan", "PAN"),
-    (3, "voter", "VOTER_ID"),
-])
-def test_yolo_classifier_maps_checkpoint_classes(monkeypatch, index, label, expected):
-    from app.services import visual_classifier_service
-
-    class FakeModel:
-        task = "classify"
-        names = {0: "aadhaar", 1: "other", 2: "pan", 3: "voter"}
-
-        def predict(self, **kwargs):
-            probs = SimpleNamespace(top1=index, top1conf=SimpleNamespace(item=lambda: 0.91))
-            return [SimpleNamespace(probs=probs)]
-
-    monkeypatch.setattr(visual_classifier_service, "_load_model", lambda p: FakeModel())
-    result = visual_classifier_service.classify_document_image(np.zeros((224, 224, 3), dtype=np.uint8))
-    assert result.available
-    assert result.label == label
-    assert result.document_type == expected
-    assert result.confident
-
-
-def test_classifier_refuses_non_classification_weights(monkeypatch):
-    from app.services import visual_classifier_service
-
-    class FakeModel:
-        task = "detect"
-
-    monkeypatch.setattr(visual_classifier_service, "_load_model", lambda p: FakeModel())
-    result = visual_classifier_service.classify_document_image(np.zeros((224, 224, 3), dtype=np.uint8))
-    assert not result.available
-    assert "not an image classifier" in result.error
-
-
-def test_classifier_threshold_is_configurable(monkeypatch):
-    from dataclasses import replace
-    from app.services import visual_classifier_service
-
-    class FakeModel:
-        task = "classify"
-        names = {0: "aadhaar", 1: "other", 2: "pan", 3: "voter"}
-
-        def predict(self, **kwargs):
-            probs = SimpleNamespace(top1=0, top1conf=SimpleNamespace(item=lambda: 0.6))
-            return [SimpleNamespace(probs=probs)]
-
-    monkeypatch.setattr(visual_classifier_service, "_load_model", lambda p: FakeModel())
-    monkeypatch.setattr(
-        visual_classifier_service, "settings",
-        replace(visual_classifier_service.settings, classifier_confidence_threshold=0.7),
-    )
-    result = visual_classifier_service.classify_document_image(np.zeros((224, 320, 3), dtype=np.uint8))
-    assert result.available
-    assert result.confidence == pytest.approx(0.6)
-    assert not result.confident
-
-
-def test_classifier_pads_landscape_image_instead_of_cropping():
-    from app.services.visual_classifier_service import _pad_to_square
-    image = np.full((200, 400, 3), 80, dtype=np.uint8)
-    padded = _pad_to_square(image)
-    assert padded.shape == (400, 400, 3)
-    assert np.array_equal(padded[100:300], image)
-
-
-def test_classifier_receives_aspect_preserved_square(monkeypatch):
-    from app.services import visual_classifier_service
-
-    class FakeModel:
-        task = "classify"
-        names = {0: "aadhaar", 1: "other", 2: "pan", 3: "voter"}
-
-        def predict(self, source, imgsz, verbose):
-            assert source.shape[0] == source.shape[1]
-            assert imgsz == 224
-            assert verbose is False
-            probs = SimpleNamespace(top1=1, top1conf=SimpleNamespace(item=lambda: 0.8))
-            return [SimpleNamespace(probs=probs)]
-
-    monkeypatch.setattr(visual_classifier_service, "_load_model", lambda p: FakeModel())
-    result = visual_classifier_service.classify_document_image(np.zeros((200, 400, 3), dtype=np.uint8))
-    assert result.available
-    assert result.label == "other"
 
 
 # ---------------------------------------------------------------------------
@@ -316,73 +230,71 @@ def test_api_rejects_missing_holder_name():
 # Validation pipeline — document category
 # ---------------------------------------------------------------------------
 
-def _mock_pipeline(monkeypatch, lines, classifier_result):
+def _mock_pipeline(monkeypatch, lines, vlm_result):
     from app.services import (
         image_preprocessing_service,
         image_quality_service,
         ocr_service,
-        visual_classifier_service,
+        qwen_service,
     )
     monkeypatch.setattr(image_preprocessing_service, "preprocess_image", lambda img: img)
     monkeypatch.setattr(image_quality_service, "analyze_quality", lambda img: _quality_ok())
     monkeypatch.setattr(ocr_service, "extract_text", lambda img: OCRResult(True, lines))
-    monkeypatch.setattr(visual_classifier_service, "classify_document_image", lambda img: classifier_result)
+    monkeypatch.setattr(
+        qwen_service,
+        "analyze_with_qwen",
+        lambda img, desc, name="": vlm_result,
+    )
 
 
-@pytest.mark.parametrize(("description", "text", "classifier_label", "classifier_cat", "detected"), [
+@pytest.mark.parametrize(("description", "text", "vlm_category", "detected"), [
     (
         "Aadhaar card",
         ["Aadhaar", "UIDAI", "Government of India"],
-        "aadhaar",
         "AADHAAR",
         "AADHAAR",
     ),
     (
         "Aadhaar card",
         ["Permanent Account Number", "Income Tax Department", "Government of India"],
-        "pan",
         "PAN",
         "PAN",
     ),
 ])
-def test_validation_uses_multiple_ocr_indicators_and_layout(
-    monkeypatch, description, text, classifier_label, classifier_cat, detected
+def test_vlm_classifies_documents_with_ocr_corroboration(
+    monkeypatch, description, text, vlm_category, detected
 ):
     image = _make_image()
     # Include a name line so name check doesn't block a MATCH
     lines = _lines(text + ["Name: Priya Sharma"])
-    _mock_pipeline(monkeypatch, lines, _classifier(classifier_label, classifier_cat))
+    _mock_pipeline(monkeypatch, lines, _vlm(vlm_category, vlm_category == expected_document(description)))
     result = validate_document(description, "Priya Sharma", "scan.png", "image/png", _encode_png(image))
     assert result.detected_document == detected
-    # For the matching case, result should be MATCH or UNABLE_TO_VERIFY (name check)
-    # For the mismatch case, result should be MISMATCH
-    if classifier_cat != detected or classifier_cat == description.split()[0].upper():
-        pass  # just verify detected_document is correct
     assert result.status.value in ("MATCH", "MISMATCH", "UNABLE_TO_VERIFY")
 
 
-def test_classifier_and_ocr_disagreement_returns_unable_to_verify(monkeypatch):
+def test_vlm_and_ocr_disagreement_returns_unable_to_verify(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India"])
-    _mock_pipeline(monkeypatch, lines, _classifier("pan", "PAN"))
+    _mock_pipeline(monkeypatch, lines, _vlm("PAN", False))
     result = validate_document("Aadhaar card", "Test User", "synthetic.png", "image/png", _encode_png(image))
     assert result.status.value == "UNABLE_TO_VERIFY"
-    assert result.checks["classifier_analysis"] == "CONFLICT"
+    assert result.checks["vlm_analysis"] == "CONFLICT"
 
 
-def test_handwritten_paper_indicators_cannot_override_other_classifier(monkeypatch):
+def test_vlm_rejects_an_other_document_category(monkeypatch):
     image = np.full((600, 400, 3), 245, dtype=np.uint8)
     lines = [
         OCRLine(v, 0.99, [[20, y], [250, y], [250, y + 15], [20, y + 15]])
         for v, y in zip(["Aadhaar", "UIDAI", "Government of India"], (80, 240, 400))
     ]
-    _mock_pipeline(monkeypatch, lines, ClassifierResult(True, "other", None, 0.96, True))
+    _mock_pipeline(monkeypatch, lines, _vlm("OTHER", False))
     result = validate_document("Aadhaar card", "Test User", "note.png", "image/png", _encode_png(image))
     assert result.status.value == "UNABLE_TO_VERIFY"
 
 
-def test_sparse_aadhaar_label_on_plain_paper_is_mismatch(monkeypatch):
-    from app.services import image_preprocessing_service, ocr_service, visual_classifier_service
+def test_sparse_aadhaar_label_requires_vlm_confirmation(monkeypatch):
+    from app.services import image_preprocessing_service, ocr_service, qwen_service
 
     image = np.full((600, 400, 3), 255, dtype=np.uint8)
     cv2.putText(image, "Aadhaar Card", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 2)
@@ -391,9 +303,13 @@ def test_sparse_aadhaar_label_on_plain_paper_is_mismatch(monkeypatch):
     lines = [OCRLine("Aadhaar Card", 0.99, [[20, 35], [220, 35], [220, 65], [20, 65]])]
     monkeypatch.setattr(image_preprocessing_service, "preprocess_image", lambda img: img)
     monkeypatch.setattr(ocr_service, "extract_text", lambda img: OCRResult(True, lines))
-    monkeypatch.setattr(visual_classifier_service, "classify_document_image", lambda img: ClassifierResult(available=False))
+    monkeypatch.setattr(
+        qwen_service,
+        "analyze_with_qwen",
+        lambda img, desc, name="": _vlm("OTHER", False),
+    )
     result = validate_document("Aadhaar card", "Test User", "paper.png", "image/png", encoded.tobytes())
-    assert result.status.value == "MISMATCH"
+    assert result.status.value == "UNABLE_TO_VERIFY"
 
 
 def test_pdf_page_evidence_is_not_combined_across_pages(monkeypatch):
@@ -401,8 +317,8 @@ def test_pdf_page_evidence_is_not_combined_across_pages(monkeypatch):
         image_preprocessing_service,
         image_quality_service,
         ocr_service,
+        qwen_service,
         validation_service,
-        visual_classifier_service,
     )
     from app.services.file_service import DocumentPage
 
@@ -423,26 +339,29 @@ def test_pdf_page_evidence_is_not_combined_across_pages(monkeypatch):
         return OCRResult(True, lines)
 
     monkeypatch.setattr(ocr_service, "extract_text", extract_text)
-    classified = []
+    vlm_pages = []
 
-    def classify_page(image):
-        classified.append(image)
-        return _classifier("aadhaar", "AADHAAR", 0.9)
+    def classify_page(image, description, holder_name=""):
+        vlm_pages.append(image)
+        return _vlm("AADHAAR")
 
-    monkeypatch.setattr(visual_classifier_service, "classify_document_image", classify_page)
+    monkeypatch.setattr(qwen_service, "analyze_with_qwen", classify_page)
     result = validate_document("Aadhaar card", "Test User", "multi.pdf", "application/pdf", b"synthetic")
     assert result.status.value == "UNABLE_TO_VERIFY"
-    assert len(classified) == 2
+    assert len(vlm_pages) == 1
 
 
-def test_low_classifier_confidence_for_occluded_page_returns_unable(monkeypatch):
-    image = np.full((360, 640, 3), 230, dtype=np.uint8)
-    cv2.rectangle(image, (230, 80), (390, 260), (20, 20, 20), -1)
+def test_vlm_quality_rejection_returns_unable(monkeypatch):
+    image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India"])
-    _mock_pipeline(monkeypatch, lines, ClassifierResult(True, "aadhaar", "AADHAAR", 0.54, False))
+    _mock_pipeline(
+        monkeypatch,
+        lines,
+        _vlm("AADHAAR", quality_sufficient=False),
+    )
     result = validate_document("Aadhaar card", "Test User", "covered.png", "image/png", _encode_png(image))
     assert result.status.value == "UNABLE_TO_VERIFY"
-    assert result.checks["classifier_analysis"] == "INSUFFICIENT"
+    assert result.checks["vlm_analysis"] == "CONFLICT"
 
 
 def test_blurry_image_returns_unable_to_verify(monkeypatch):
@@ -457,19 +376,29 @@ def test_blurry_image_returns_unable_to_verify(monkeypatch):
 def test_optional_models_are_not_reported_as_passed(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India"])
-    _mock_pipeline(monkeypatch, lines, ClassifierResult(available=False))
+    _mock_pipeline(
+        monkeypatch,
+        lines,
+        QwenResult(available=False, error="Qwen2.5-VL is disabled."),
+    )
     result = validate_document("Aadhaar card", "Test User", "scan.png", "image/png", _encode_png(image))
     assert result.status.value == "UNABLE_TO_VERIFY"
     assert result.checks["document_detection"] == "NOT_CONFIGURED"
-    assert result.checks["classifier_analysis"] == "UNAVAILABLE"
     assert result.checks["vlm_analysis"] == "NOT_CONFIGURED"
 
 
-def test_classifier_model_failure_does_not_crash_validation_or_health(monkeypatch):
-    from app.services import visual_classifier_service
+def test_vlm_unavailable_does_not_crash_validation_or_health(monkeypatch):
+    from app.services import qwen_service
 
-    monkeypatch.setattr(visual_classifier_service, "_load_model", lambda p: (_ for _ in ()).throw(RuntimeError("fail")))
-    image = np.random.default_rng(9).integers(0, 256, (360, 640, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        qwen_service,
+        "analyze_with_qwen",
+        lambda img, desc, name="": QwenResult(
+            available=False,
+            error="Qwen inference failed.",
+        ),
+    )
+    image = _make_image()
     response = client.post(
         "/api/validate-document",
         data={"description": "Aadhaar card", "holder_name": "Test User"},
@@ -484,58 +413,108 @@ def test_classifier_model_failure_does_not_crash_validation_or_health(monkeypatc
 # Qwen / VLM
 # ---------------------------------------------------------------------------
 
-def test_qwen_disabled_is_reported_as_not_configured():
+def test_qwen_disabled_is_reported_as_not_configured(monkeypatch):
+    from dataclasses import replace
     from app.services import qwen_service
+    monkeypatch.setattr(qwen_service, "settings", replace(qwen_service.settings, qwen_enabled=False))
     result = qwen_service.analyze_with_qwen(np.zeros((224, 224, 3), dtype=np.uint8), "Aadhaar card")
     assert not result.available
     assert "disabled" in result.error
 
 
-def test_qwen_disagreement_with_page_evidence_returns_unable_to_verify(monkeypatch):
-    from app.services import qwen_service
-    from app.services.qwen_service import QwenResult
+def test_torch_runtime_is_prepared_before_ocr(monkeypatch):
+    from app.services import (
+        image_preprocessing_service,
+        image_quality_service,
+        ocr_service,
+        qwen_service,
+    )
 
+    events = []
+    monkeypatch.setattr(
+        qwen_service,
+        "prepare_torch_runtime",
+        lambda: events.append("torch"),
+    )
+    monkeypatch.setattr(image_preprocessing_service, "preprocess_image", lambda img: img)
+    monkeypatch.setattr(image_quality_service, "analyze_quality", lambda img: _quality_ok())
+    monkeypatch.setattr(
+        ocr_service,
+        "extract_text",
+        lambda img: (events.append("ocr") or OCRResult(True, [])),
+    )
+    monkeypatch.setattr(
+        qwen_service,
+        "analyze_with_qwen",
+        lambda img, desc, name="": (events.append("vlm") or _vlm("AADHAAR")),
+    )
+
+    validate_document(
+        "Aadhaar card",
+        "Test User",
+        "scan.png",
+        "image/png",
+        _encode_png(_make_image()),
+    )
+
+    assert events == ["torch", "ocr", "vlm"]
+
+
+def test_qwen_disagreement_with_page_evidence_returns_unable_to_verify(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India"])
-    _mock_pipeline(monkeypatch, lines, _classifier("aadhaar", "AADHAAR", 0.97))
-    monkeypatch.setattr(
-        qwen_service, "analyze_with_qwen",
-        lambda img, desc, name="": QwenResult(
-            available=True,
-            detected=None,
-            detected_category="PAN",
-            detected_category_label="PAN",
-            description_match=False,
-            structure_visible=True,
-            quality_sufficient=True,
-            printed_identity_card=True,
-            handwritten_paper=False,
-            cropped=False,
-            obstructed=False,
-        ),
-    )
+    _mock_pipeline(monkeypatch, lines, _vlm("PAN", False))
     result = validate_document("Aadhaar card", "Test User", "synthetic.png", "image/png", _encode_png(image))
     assert result.status.value == "UNABLE_TO_VERIFY"
     assert result.checks["vlm_analysis"] == "CONFLICT"
 
 
 def test_vlm_unavailable_returns_unable_to_verify_for_certificate(monkeypatch):
-    """For non-YOLO document types, VLM disabled means UNABLE_TO_VERIFY."""
+    """All document categories require VLM category evidence."""
+    from dataclasses import replace
     from app.services import (
         image_preprocessing_service,
         image_quality_service,
         ocr_service,
-        visual_classifier_service,
     )
     image = _make_image()
     lines = _lines(["Income Certificate", "Government of Telangana", "This is to certify"])
     monkeypatch.setattr(image_preprocessing_service, "preprocess_image", lambda img: img)
     monkeypatch.setattr(image_quality_service, "analyze_quality", lambda img: _quality_ok())
     monkeypatch.setattr(ocr_service, "extract_text", lambda img: OCRResult(True, lines))
-    monkeypatch.setattr(visual_classifier_service, "classify_document_image", lambda img: ClassifierResult(available=False))
+    _mock_pipeline(
+        monkeypatch,
+        lines,
+        QwenResult(available=False, error="Qwen2.5-VL is disabled."),
+    )
     result = validate_document("income certificate", "Deepika Yeluri", "cert.png", "image/png", _encode_png(image))
     assert result.status.value == "UNABLE_TO_VERIFY"
-    assert result.checks["classifier_analysis"] == "NOT_APPLICABLE_CLASSIFIER"
+    assert result.checks["vlm_analysis"] == "NOT_CONFIGURED"
+
+
+def test_vlm_classifies_certificate_without_ocr_but_cannot_match_name(monkeypatch):
+    image = _make_image()
+    _mock_pipeline(
+        monkeypatch,
+        [],
+        _vlm(
+            "INCOME_CERTIFICATE",
+            holder_name_hint="Priya Sharma",
+        ),
+    )
+
+    result = validate_document(
+        "income certificate",
+        "Priya Sharma",
+        "certificate.png",
+        "image/png",
+        _encode_png(image),
+    )
+
+    assert result.status.value == "UNABLE_TO_VERIFY"
+    assert result.detected_document == "INCOME_CERTIFICATE"
+    assert result.holder_name_check.status.value == "UNABLE_TO_VERIFY"
+    assert result.checks["vlm_analysis"] == "PASSED"
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +524,7 @@ def test_vlm_unavailable_returns_unable_to_verify_for_certificate(monkeypatch):
 def test_holder_name_match_exact(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India", "Name: Deepika Yeluri"])
-    _mock_pipeline(monkeypatch, lines, _classifier("aadhaar", "AADHAAR"))
+    _mock_pipeline(monkeypatch, lines, _vlm("AADHAAR"))
     result = validate_document("Aadhaar card", "Deepika Yeluri", "scan.png", "image/png", _encode_png(image))
     assert result.holder_name_check.status.value in ("MATCH", "UNABLE_TO_VERIFY")
 
@@ -594,6 +573,14 @@ def test_holder_name_missing_returns_unable(monkeypatch):
     assert result.status.value == "UNABLE_TO_VERIFY"
 
 
+def test_vlm_holder_name_hint_cannot_replace_ocr_evidence():
+    from app.services.holder_name_service import check_holder_name
+
+    result = check_holder_name("Deepika Yeluri", [], "Deepika Yeluri")
+
+    assert result.status.value == "UNABLE_TO_VERIFY"
+
+
 def test_holder_name_empty_supplied_returns_unable():
     from app.services.holder_name_service import check_holder_name
     lines = [OCRLine("Name: Deepika Yeluri", 0.99, [[0, 0], [200, 0], [200, 20], [0, 20]])]
@@ -611,6 +598,21 @@ def test_holder_name_does_not_match_authority_line():
     assert result.status.value == "MATCH"
 
 
+def test_conflicting_vlm_name_hint_cannot_confirm_ocr_match():
+    from app.services.holder_name_service import check_holder_name
+
+    lines = [
+        OCRLine(
+            "Name: Deepika Yeluri",
+            0.99,
+            [[0, 0], [200, 0], [200, 20], [0, 20]],
+        )
+    ]
+    result = check_holder_name("Deepika Yeluri", lines, "Rajesh Kumar")
+
+    assert result.status.value == "UNABLE_TO_VERIFY"
+
+
 def test_holder_name_single_common_word_not_sufficient():
     from app.services.holder_name_service import check_holder_name
     # "Kumar" alone should not match "Deepika Kumar Yeluri"
@@ -624,7 +626,7 @@ def test_holder_name_mismatch_causes_no_overall_match(monkeypatch):
     """Even when document category matches, a name mismatch prevents YES."""
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India", "Name: Rajesh Kumar"])
-    _mock_pipeline(monkeypatch, lines, _classifier("aadhaar", "AADHAAR"))
+    _mock_pipeline(monkeypatch, lines, _vlm("AADHAAR"))
     result = validate_document("Aadhaar card", "Deepika Yeluri", "scan.png", "image/png", _encode_png(image))
     # Category matches but name mismatches → MISMATCH or UNABLE_TO_VERIFY, never YES
     assert result.result != "YES"
@@ -633,7 +635,7 @@ def test_holder_name_mismatch_causes_no_overall_match(monkeypatch):
 def test_holder_name_check_in_response_has_required_fields(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India"])
-    _mock_pipeline(monkeypatch, lines, _classifier("aadhaar", "AADHAAR"))
+    _mock_pipeline(monkeypatch, lines, _vlm("AADHAAR"))
     result = validate_document("Aadhaar card", "Test User", "scan.png", "image/png", _encode_png(image))
     assert hasattr(result.holder_name_check, "status")
     assert hasattr(result.holder_name_check, "name_match")
@@ -680,7 +682,7 @@ def test_unsupported_document_returns_422_via_api():
 def test_correct_document_and_correct_holder_name_returns_match(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India", "Name: Priya Sharma"])
-    _mock_pipeline(monkeypatch, lines, _classifier("aadhaar", "AADHAAR"))
+    _mock_pipeline(monkeypatch, lines, _vlm("AADHAAR"))
     result = validate_document("Aadhaar card", "Priya Sharma", "scan.png", "image/png", _encode_png(image))
     assert result.holder_name_check.status.value in ("MATCH", "UNABLE_TO_VERIFY")
     # If name matched, overall should be MATCH
@@ -691,7 +693,7 @@ def test_correct_document_and_correct_holder_name_returns_match(monkeypatch):
 def test_correct_document_wrong_holder_name_not_yes(monkeypatch):
     image = _make_image()
     lines = _lines(["Aadhaar", "UIDAI", "Government of India", "Name: Priya Sharma"])
-    _mock_pipeline(monkeypatch, lines, _classifier("aadhaar", "AADHAAR"))
+    _mock_pipeline(monkeypatch, lines, _vlm("AADHAAR"))
     result = validate_document("Aadhaar card", "Rajesh Kumar", "scan.png", "image/png", _encode_png(image))
     assert result.result != "YES"
 
@@ -699,6 +701,6 @@ def test_correct_document_wrong_holder_name_not_yes(monkeypatch):
 def test_wrong_document_correct_looking_name_returns_mismatch_or_unable(monkeypatch):
     image = _make_image()
     lines = _lines(["Permanent Account Number", "Income Tax Department", "Government of India"])
-    _mock_pipeline(monkeypatch, lines, _classifier("pan", "PAN"))
+    _mock_pipeline(monkeypatch, lines, _vlm("PAN", False))
     result = validate_document("Aadhaar card", "Test User", "scan.png", "image/png", _encode_png(image))
     assert result.result in ("NO", "UNABLE_TO_VERIFY")

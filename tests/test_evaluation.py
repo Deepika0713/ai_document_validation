@@ -8,16 +8,15 @@ import cv2
 import numpy as np
 import pymupdf
 
-from app.schemas.validation_schema import DocumentType
 from app.services import (
     image_preprocessing_service,
     image_quality_service,
     ocr_service,
-    visual_classifier_service,
+    qwen_service,
 )
 from app.services.image_quality_service import QualityResult
 from app.services.ocr_service import OCRLine, OCRResult
-from app.services.visual_classifier_service import ClassifierResult
+from app.services.qwen_service import QwenResult
 
 
 SCRIPT_PATH = (
@@ -60,7 +59,7 @@ def _write_manifest(path: Path, rows: list[dict[str, str]]) -> None:
         writer.writerows(rows)
 
 
-def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch):
+def test_evaluation_writes_vlm_and_decision_results(tmp_path, monkeypatch):
     dataset = tmp_path / "dataset"
     aadhaar_bytes = _write_png(dataset / "aadhaar" / "synthetic-aadhaar.png", 40)
     pan_bytes = _write_png(dataset / "pan" / "synthetic-pan.png", 210)
@@ -128,22 +127,26 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
 
     monkeypatch.setattr(ocr_service, "extract_text", extract_text)
 
-    def classify(image):
+    def classify(image, description, holder_name=""):
         if int(np.mean(image)) < 100:
-            label, category = "aadhaar", "AADHAAR"
+            category = "AADHAAR"
         else:
-            label, category = "pan", "PAN"
-        confidence = 0.7
-        return ClassifierResult(
-            True,
-            label,
-            category,
-            confidence,
-            confidence >= visual_classifier_service.settings.classifier_confidence_threshold,
+            category = "PAN"
+        return QwenResult(
+            available=True,
+            detected_category=category,
+            detected_category_label=category,
+            description_match=category == "AADHAAR",
+            structure_visible=True,
+            quality_sufficient=True,
+            printed_document=True,
+            handwritten_paper=False,
+            cropped=False,
+            obstructed=False,
+            holder_name_hint="Synthetic User",
         )
 
-    monkeypatch.setattr(visual_classifier_service, "classify_document_image", classify)
-    original_threshold = visual_classifier_service.settings.classifier_confidence_threshold
+    monkeypatch.setattr(qwen_service, "analyze_with_qwen", classify)
     results_dir = tmp_path / "results"
     original_aadhaar = aadhaar_bytes
     original_pan = pan_bytes
@@ -156,14 +159,11 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
             str(dataset),
             "--results-dir",
             str(results_dir),
-            "--thresholds",
-            "0.5,0.75",
         ]
     )
     result = json.loads((results_dir / "evaluation_results.json").read_text())
 
     assert exit_code == 0
-    assert visual_classifier_service.settings.classifier_confidence_threshold == original_threshold
     assert (dataset / "aadhaar" / "synthetic-aadhaar.png").read_bytes() == original_aadhaar
     assert (dataset / "pan" / "synthetic-pan.png").read_bytes() == original_pan
     assert result["dataset_size"] == 3
@@ -174,33 +174,22 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
     ]["aadhaar"] == 1
     assert result["category_classification"]["macro_f1"] == 2 / 3
     assert result["category_classification"]["per_category"]["voter"]["f1"] == 0.0
-    assert [row["threshold"] for row in result["threshold_comparison"]] == [
-        0.5,
-        0.75,
-        original_threshold,
-    ]
-    assert result["threshold_comparison"][1]["uncertain_predictions"] == 1
-    assert (
-        result["threshold_comparison"][1]["correct_predictions"]
-        + result["threshold_comparison"][1]["incorrect_predictions"]
-        == result["threshold_comparison"][1]["prediction_count"]
-    )
     assert (results_dir / "evaluation_results.csv").is_file()
     assert (results_dir / "predictions.csv").is_file()
     assert (results_dir / "metrics.json").is_file()
     assert (results_dir / "confusion_matrix.csv").is_file()
-    assert (results_dir / "threshold_comparison.csv").is_file()
+    assert (results_dir / "category_confusion_matrix.csv").is_file()
     report = (results_dir / "evaluation_report.md").read_text(encoding="utf-8")
     assert "False-positive examples" in report
     assert "UNABLE_TO_VERIFY" in report
     saved_json = json.loads((results_dir / "evaluation_results.json").read_text())
     assert len(saved_json["records"]) == 3
     assert saved_json["records"][2]["prediction"] == "ERROR"
-    assert saved_json["records"][0]["classifier_confidence"] == 0.7
+    assert saved_json["records"][0]["vlm_category"] == "aadhaar"
     assert saved_json["records"][0]["ocr_evidence_status"] == "PASSED"
     assert saved_json["records"][0]["image_quality_status"] == "PASSED"
     page_evidence = json.loads(saved_json["records"][0]["page_evidence"])
-    assert page_evidence[0]["yolo_category"] == "aadhaar"
+    assert page_evidence[0]["vlm_category"] == "aadhaar"
     assert saved_json["quality_category_metrics"]["clear"]["sample_count"] == 2
     assert saved_json["quality_category_metrics"]["degraded"]["sample_count"] == 1
     assert "false_positive_rate" in saved_json["decision_metrics"]
@@ -210,9 +199,7 @@ def test_evaluation_writes_results_and_compares_thresholds(tmp_path, monkeypatch
 def test_empty_dataset_report_does_not_invent_metrics(tmp_path):
     manifest = tmp_path / "manifest.csv"
     _write_manifest(manifest, [])
-    results = evaluation.run_evaluation(
-        manifest, tmp_path, tmp_path / "results", [0.5]
-    )
+    results = evaluation.run_evaluation(manifest, tmp_path, tmp_path / "results")
     report = (tmp_path / "results" / "evaluation_report.md").read_text()
     assert results["dataset_size"] == 0
     assert results["decision_metrics"]["accuracy"] is None
@@ -228,7 +215,7 @@ def test_category_metrics_count_each_document_once_across_multiple_descriptions(
         "filename": "aadhaar/sample-001.jpg",
         "sample_id": "S0001",
         "expected_category": "aadhaar",
-        "classifier_category": "aadhaar",
+        "vlm_category": "aadhaar",
     }
     result = evaluation._category_metrics(
         [
@@ -255,7 +242,7 @@ def test_evaluation_rejects_dataset_path_traversal(tmp_path):
         raise AssertionError("path traversal must be rejected")
 
 
-def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
+def test_evaluator_keeps_multipage_vlm_and_ocr_evidence_page_local(
     tmp_path, monkeypatch
 ):
     dataset = tmp_path / "dataset"
@@ -287,7 +274,7 @@ def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
         ],
     ]
     ocr_index = 0
-    classifier_index = 0
+    vlm_categories = []
 
     def extract_text(_image):
         nonlocal ocr_index
@@ -303,18 +290,24 @@ def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
         ]
         return OCRResult(True, lines)
 
-    def classify(_image):
-        nonlocal classifier_index
-        label, category = (
-            ("aadhaar", "AADHAAR")
-            if classifier_index == 0
-            else ("pan", "PAN")
+    def classify(_image, description, holder_name=""):
+        category = "PAN"
+        vlm_categories.append(category)
+        return QwenResult(
+            available=True,
+            detected_category=category,
+            detected_category_label=category,
+            description_match=True,
+            structure_visible=True,
+            quality_sufficient=True,
+            printed_document=True,
+            handwritten_paper=False,
+            cropped=False,
+            obstructed=False,
         )
-        classifier_index += 1
-        return ClassifierResult(True, label, category, 0.99, True)
 
     monkeypatch.setattr(ocr_service, "extract_text", extract_text)
-    monkeypatch.setattr(visual_classifier_service, "classify_document_image", classify)
+    monkeypatch.setattr(qwen_service, "analyze_with_qwen", classify)
 
     with evaluation.TestClient(evaluation.app) as client:
         result = evaluation._evaluate_sample(
@@ -335,14 +328,17 @@ def test_evaluator_keeps_multipage_classifier_and_ocr_evidence_page_local(
         )
 
     assert result["prediction"] in ("YES", "UNABLE_TO_VERIFY", "NO")
-    assert result["classifier_category"] == "MULTIPLE"
+    assert result["vlm_category"] == "pan"
+    assert vlm_categories == ["PAN"]
     page_evidence = json.loads(result["page_evidence"])
-    assert [page["yolo_category"] for page in page_evidence] == ["aadhaar", "pan"]
+    assert [page["vlm_category"] for page in page_evidence] == [
+        "UNAVAILABLE",
+        "pan",
+    ]
     assert [page["page"] for page in page_evidence] == [1, 2]
     assert set(page_evidence[0]) == {
         "page",
         "image_quality",
         "ocr",
-        "yolo_category",
-        "yolo_confidence",
+        "vlm_category",
     }

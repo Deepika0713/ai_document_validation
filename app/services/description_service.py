@@ -46,10 +46,6 @@ _CATEGORIES: list[tuple[str, tuple[str, ...]]] = [
     ),
 ]
 
-# Canonical categories that the YOLO classifier can directly corroborate
-YOLO_SUPPORTED: frozenset[str] = frozenset({"AADHAAR", "PAN", "VOTER_ID"})
-
-
 def expected_document(description: str) -> str:
     """Return the canonical category string for the description.
 
@@ -68,7 +64,3 @@ def expected_document(description: str) -> str:
             "and various government-issued certificates."
         )
     return matches[0]
-
-
-def is_yolo_supported(category: str) -> bool:
-    return category in YOLO_SUPPORTED
